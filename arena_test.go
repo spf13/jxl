@@ -2,14 +2,23 @@ package jxl
 
 import (
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"testing"
 	"weak"
 )
 
-// resetPlaneCache empties the shared cache so a test sees only its own planes.
+// resetPlaneCache empties the shared cache so a test sees only its own
+// planes. Cache entries are weak and die at any GC, so it also finishes any
+// cycle in flight and turns the collector off for the rest of the test;
+// tests that want a collection call runtime.GC themselves.
 func resetPlaneCache(t *testing.T) {
 	t.Helper()
+
+	runtime.GC()
+
+	old := debug.SetGCPercent(-1)
+	t.Cleanup(func() { debug.SetGCPercent(old) })
 
 	planeCache.mu.Lock()
 	planeCache.free = nil
