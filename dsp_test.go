@@ -674,7 +674,7 @@ func TestApplyEPFKeepsPlanes(t *testing.T) {
 			before[c] = slices.Clone(planes[c])
 		}
 
-		if err := d.applyEPF(f, planes, w, h, 3); err != nil {
+		if err := d.applyEPF(f, planes, w, h, 3, nil); err != nil {
 			t.Fatalf("%d iterations: %v", iters, err)
 		}
 

@@ -601,7 +601,25 @@ func (d *decoder) renderFrame(f *frame, channels int) ([][]float32, error) {
 
 	color := d.colorPlanes(f)
 
+	var gab []*gabKernel
+
 	if g := &f.hdr.filter; g.gab {
+		weights := [3][2]float32{
+			{g.gabXWeight1, g.gabXWeight2},
+			{g.gabYWeight1, g.gabYWeight2},
+			{g.gabBWeight1, g.gabBWeight2},
+		}
+
+		// With one or two EPF iterations, gaborish runs fused with EPF
+		// pass 1 inside applyEPF.
+		if fuseGaborishEPF && (g.epfIters == 1 || g.epfIters == 2) && (color >= 3 || color == 1) {
+			for c := range min(color, 3) {
+				gab = append(gab, newGabKernel(cw, weights[c][0], weights[c][1]))
+			}
+		}
+	}
+
+	if g := &f.hdr.filter; g.gab && gab == nil {
 		weights := [3][2]float32{
 			{g.gabXWeight1, g.gabXWeight2},
 			{g.gabYWeight1, g.gabYWeight2},
@@ -619,7 +637,7 @@ func (d *decoder) renderFrame(f *frame, channels int) ([][]float32, error) {
 		d.arena.put(scratch)
 	}
 
-	if err := d.applyEPF(f, planes, cw, ch, color); err != nil {
+	if err := d.applyEPF(f, planes, cw, ch, color, gab); err != nil {
 		return nil, err
 	}
 
@@ -808,7 +826,13 @@ func (d *decoder) toPlanes(f *frame, w, h int) ([][]float32, error) {
 	return planes, nil
 }
 
-func (d *decoder) applyEPF(f *frame, planes [][]float32, w, h, color int) error {
+// fuseGaborishEPF enables the banded gaborish + EPF pass 1. Tests turn it
+// off to compare against the separate full-frame passes.
+var fuseGaborishEPF = true
+
+// applyEPF runs the edge-preserving filter. A non-nil gab runs gaborish
+// first, fused with pass 1 (one or two iterations only).
+func (d *decoder) applyEPF(f *frame, planes [][]float32, w, h, color int, gab []*gabKernel) error {
 	rf := &f.hdr.filter
 
 	if rf.epfIters == 0 {
@@ -847,7 +871,13 @@ func (d *decoder) applyEPF(f *frame, planes [][]float32, w, h, color int) error 
 		e.pass0(rf.epfPass0SigmaScale, rf.epfBorderSadMul)
 	}
 
-	e.pass1(1, rf.epfBorderSadMul)
+	if gab != nil {
+		src := slices.Clone(e.planes)
+		e.planes = e.out
+		e.gaborishPass1(src, gab, 1, rf.epfBorderSadMul)
+	} else {
+		e.pass1(1, rf.epfBorderSadMul)
+	}
 
 	if rf.epfIters >= 2 {
 		e.pass2(rf.epfPass2SigmaScale, rf.epfBorderSadMul)
