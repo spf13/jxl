@@ -55,7 +55,9 @@ func (a *arena) take(n int) []float32 {
 		return nil
 	}
 
+	n0 := len(c.free)
 	c.free = append(c.free[:best], c.free[best+1:]...)
+	clear(c.free[len(c.free):n0]) // drop the stale copy of the last entry
 
 	return bestBuf[:n]
 }
