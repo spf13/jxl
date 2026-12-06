@@ -814,7 +814,7 @@ func (m *modImage) decodeChannel(r *bitReader, sr *symbolReader, tree *maTree,
 
 	wp.reset(wph, c.w)
 
-	if decodeChannelFast(r, sr, tree, c, chan_, streamID, wp, props) {
+	if modularFastPath && decodeChannelFast(r, sr, tree, c, chan_, streamID, wp, props) {
 		return
 	}
 
@@ -898,6 +898,10 @@ func (m *modImage) decodeChannel(r *bitReader, sr *symbolReader, tree *maTree,
 		}
 	}
 }
+
+// modularFastPath enables decodeChannelFast. Tests turn it off to check the
+// fast path against the generic loop.
+var modularFastPath = true
 
 // maxFastSubtree caps the nodes decodeChannelFast inspects per channel.
 const maxFastSubtree = 256
