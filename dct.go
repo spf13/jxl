@@ -285,7 +285,7 @@ func idctBatch(n, m int, from []float32, fromStride int, to []float32, toStride 
 
 	rest := tmp[n*m:]
 
-	idctBatch(h, m, tmp, m, tmp, m, rest)
+	idctColumns(h, m, tmp, m, tmp, m, rest)
 
 	for i := n - 1; i > h; i-- {
 		a, b := tmp[i*m:][:m], tmp[(i-1)*m:][:m]
@@ -300,7 +300,7 @@ func idctBatch(n, m int, from []float32, fromStride int, to []float32, toStride 
 		r[j] *= dctSqrt2
 	}
 
-	idctBatch(h, m, tmp[h*m:], m, tmp[h*m:], m, rest)
+	idctColumns(h, m, tmp[h*m:], m, tmp[h*m:], m, rest)
 
 	mul := dctMultipliers[bits.TrailingZeros(uint(n))]
 
