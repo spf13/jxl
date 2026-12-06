@@ -419,7 +419,7 @@ func absF(v float32) float32 {
 
 // gabStrip is the number of rows gaborishPass1 filters before running the
 // EPF pass-1 rows they unlock, so both stages work on rows still in cache.
-const gabStrip = 16
+const gabStrip = 4
 
 // gaborishPass1 runs gaborish on src into e.planes and then EPF pass 1, band
 // by band, instead of as two full-frame passes. Pass 1 writes its output
