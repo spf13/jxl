@@ -814,6 +814,10 @@ func (m *modImage) decodeChannel(r *bitReader, sr *symbolReader, tree *maTree,
 
 	wp.reset(wph, c.w)
 
+	if modularFastPath && decodeChannelFast(r, sr, tree, c, chan_, streamID, wp, props) {
+		return
+	}
+
 	base := props[:numNonRefProperties:numNonRefProperties]
 
 	base[0] = int32(chan_)
@@ -893,6 +897,155 @@ func (m *modImage) decodeChannel(r *bitReader, sr *symbolReader, tree *maTree,
 			return
 		}
 	}
+}
+
+// modularFastPath enables decodeChannelFast. Tests turn it off to check the
+// fast path against the generic loop.
+var modularFastPath = true
+
+// maxFastSubtree caps the nodes decodeChannelFast inspects per channel.
+const maxFastSubtree = 256
+
+// channelSubtree returns the root of the part of tree that applies to a
+// channel: properties 0 (channel) and 1 (stream) are fixed for the whole
+// channel, so the nodes that split on them resolve up front. It also
+// reports which properties the subtree reads and whether any leaf uses the
+// weighted predictor; ok is false when the subtree is too large to inspect.
+func channelSubtree(tree *maTree, chan_, streamID int) (root uint32, used uint64, wpLeaf, ok bool) {
+	nodes := tree.nodes
+	fixed := [2]int32{int32(chan_), int32(streamID)}
+
+	for p := nodes[root].property; p == 0 || p == 1; p = nodes[root].property {
+		n := &nodes[root]
+
+		root = n.child
+		if fixed[p] <= n.val {
+			root++
+		}
+	}
+
+	var stack [maxFastSubtree]uint32
+
+	stack[0] = root
+	top, seen := 1, 0
+
+	for top > 0 {
+		top--
+		n := &nodes[stack[top]]
+
+		if seen++; seen > maxFastSubtree {
+			return 0, 0, false, false
+		}
+
+		if n.property < 0 {
+			wpLeaf = wpLeaf || n.predictor() == predWeighted
+
+			continue
+		}
+
+		if n.property >= 64 || top+2 > len(stack) {
+			return 0, 0, false, false
+		}
+
+		used |= 1 << n.property
+		stack[top], stack[top+1] = n.child, n.child+1
+		top += 2
+	}
+
+	return root, used, wpLeaf, true
+}
+
+// decodeChannelFast decodes a channel whose subtree reads no property
+// other than the weighted-predictor one, the common shape for VarDCT LF
+// and HF metadata. It skips the property vector and the reference
+// properties, and the weighted predictor too when nothing needs it (its
+// state is per channel). The arithmetic per sample is decodeChannel's, so
+// the output is identical. It reports false, having read nothing, when the
+// channel does not qualify.
+func decodeChannelFast(r *bitReader, sr *symbolReader, tree *maTree, c *modChannel,
+	chan_, streamID int, wp *wpState, props []int32,
+) bool {
+	root, used, wpLeaf, ok := channelSubtree(tree, chan_, streamID)
+	if !ok || used&^(1<<wpProperty) != 0 {
+		return false
+	}
+
+	nodes := tree.nodes
+	needWP := tree.usesWP && (wpLeaf || used != 0)
+	leaf := &nodes[root]
+	single := leaf.property < 0
+
+	for y := range c.h {
+		row := c.row(y)
+
+		rowTop, rowTopTop := row, row
+		if y > 0 {
+			rowTop = c.row(y - 1)
+		}
+		if y > 1 {
+			rowTopTop = c.row(y - 2)
+		}
+
+		for x := range c.w {
+			var d predData
+
+			if y > 1 && x > 1 && x+2 < c.w {
+				d = predData{
+					left:          row[x-1],
+					top:           rowTop[x],
+					topleft:       rowTop[x-1],
+					topright:      rowTop[x+1],
+					leftleft:      row[x-2],
+					toptop:        rowTopTop[x],
+					toprightright: rowTop[x+2],
+				}
+			} else {
+				d = predictionAt(c, x, y)
+			}
+
+			var wpPred int64
+
+			if needWP {
+				var wpProp int32
+
+				wpPred, wpProp = wp.predictAndProperty(x, y, &d)
+				props[wpProperty] = wpProp
+			}
+
+			n := leaf
+			if !single {
+				i := root
+
+				for {
+					n = &nodes[i]
+					if n.property < 0 {
+						break
+					}
+
+					i = n.child
+					if props[n.property] <= n.val {
+						i++
+					}
+				}
+			}
+
+			guess := predictOne(n.predictor(), d, wpPred) + int64(n.val)
+			dec := sr.readSigned(&tree.histograms, r, int(n.id))
+			val := int32(guess + int64(n.child)*int64(dec))
+
+			if needWP {
+				wp.updateErrors(val, x, y)
+			}
+
+			row[x] = val
+		}
+
+		if r.err() != nil {
+			return true
+		}
+	}
+
+	return true
 }
 
 const (
