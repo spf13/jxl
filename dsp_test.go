@@ -632,8 +632,11 @@ func TestCbrtAsmMatchesGo(t *testing.T) {
 }
 
 func (a *arena) holds(b []float32) bool {
-	for _, f := range a.free {
-		if &f[0] == &b[0] {
+	planeCache.mu.Lock()
+	defer planeCache.mu.Unlock()
+
+	for _, w := range planeCache.free {
+		if p := w.Value(); p != nil && &(*p)[0] == &b[0] {
 			return true
 		}
 	}

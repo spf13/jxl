@@ -1,10 +1,23 @@
 package jxl
 
-import "sync"
+import (
+	"sync"
+	"weak"
+)
 
-type arena struct {
+// arena recycles float32 planes. Freed planes go to a cache shared by all
+// decoders, so a decode that follows another (a library scan, say) reuses
+// memory that is already mapped instead of faulting in fresh pages. The
+// cache holds its planes weakly: whatever is still unused at the next
+// garbage collection is freed as before, so it never pins memory.
+type arena struct{}
+
+// maxCachedPlanes bounds the cache scan; older entries are dropped first.
+const maxCachedPlanes = 64
+
+var planeCache struct {
 	mu   sync.Mutex
-	free [][]float32
+	free []weak.Pointer[[]float32]
 }
 
 func (a *arena) take(n int) []float32 {
@@ -12,30 +25,41 @@ func (a *arena) take(n int) []float32 {
 		return nil
 	}
 
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	c := &planeCache
 
-	best := -1
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
-	for i, b := range a.free {
-		if cap(b) < n {
+	best, bestCap := -1, 0
+	live := c.free[:0]
+
+	var bestBuf []float32
+
+	for _, w := range c.free {
+		p := w.Value()
+		if p == nil {
 			continue
 		}
 
-		if best < 0 || cap(b) < cap(a.free[best]) {
-			best = i
+		live = append(live, w)
+
+		if b := *p; cap(b) >= n && (best < 0 || cap(b) < bestCap) {
+			best, bestCap, bestBuf = len(live)-1, cap(b), b
 		}
 	}
+
+	clear(c.free[len(live):])
+	c.free = live
 
 	if best < 0 {
 		return nil
 	}
 
-	b := a.free[best]
-	a.free[best] = a.free[len(a.free)-1]
-	a.free = a.free[:len(a.free)-1]
+	n0 := len(c.free)
+	c.free = append(c.free[:best], c.free[best+1:]...)
+	clear(c.free[len(c.free):n0]) // drop the stale copy of the last entry
 
-	return b[:n]
+	return bestBuf[:n]
 }
 
 func (a *arena) get(n int) []float32 {
@@ -64,16 +88,22 @@ func (a *arena) put(b []float32) {
 
 	b = b[:cap(b)]
 
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	c := &planeCache
 
-	for _, f := range a.free {
-		if &f[0] == &b[0] {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for _, w := range c.free {
+		if p := w.Value(); p != nil && &(*p)[0] == &b[0] {
 			return
 		}
 	}
 
-	a.free = append(a.free, b)
+	if len(c.free) >= maxCachedPlanes {
+		c.free = append(c.free[:0], c.free[1:]...)
+	}
+
+	c.free = append(c.free, weak.Make(&b))
 }
 
 func (a *arena) putAll(bs [][]float32) {
