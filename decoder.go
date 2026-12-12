@@ -942,18 +942,53 @@ func (d *decoder) interleave(planes [][]float32) []float32 {
 	if m.orient == orIdentity {
 		overRows(d.threads, h, func(y0, y1 int) {
 			lo, hi := y0*w, y1*w
-
-			if channels == 1 {
-				copy(interleaved[lo:hi], planes[0][lo:hi])
-
+			if lo >= hi {
 				return
 			}
 
-			for i := lo; i < hi; i++ {
-				dst := interleaved[i*channels : (i+1)*channels]
+			switch channels {
+			case 1:
+				copy(interleaved[lo:hi], planes[0][lo:hi])
+			case 3:
+				p0 := planes[0][lo:hi]
+				p1 := planes[1][lo:hi]
+				p2 := planes[2][lo:hi]
+				dst := interleaved[lo*3 : hi*3]
+				_ = dst[len(p0)*3-1]
+				_ = p1[len(p0)-1]
+				_ = p2[len(p0)-1]
 
-				for c, p := range planes {
-					dst[c] = p[i]
+				for i, v0 := range p0 {
+					j := i * 3
+					dst[j] = v0
+					dst[j+1] = p1[i]
+					dst[j+2] = p2[i]
+				}
+			case 4:
+				p0 := planes[0][lo:hi]
+				p1 := planes[1][lo:hi]
+				p2 := planes[2][lo:hi]
+				p3 := planes[3][lo:hi]
+				dst := interleaved[lo*4 : hi*4]
+				_ = dst[len(p0)*4-1]
+				_ = p1[len(p0)-1]
+				_ = p2[len(p0)-1]
+				_ = p3[len(p0)-1]
+
+				for i, v0 := range p0 {
+					j := i * 4
+					dst[j] = v0
+					dst[j+1] = p1[i]
+					dst[j+2] = p2[i]
+					dst[j+3] = p3[i]
+				}
+			default:
+				for i := lo; i < hi; i++ {
+					dst := interleaved[i*channels : (i+1)*channels]
+
+					for c, p := range planes {
+						dst[c] = p[i]
+					}
 				}
 			}
 		})

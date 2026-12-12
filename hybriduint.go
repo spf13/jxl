@@ -45,6 +45,10 @@ func (h hybridUint) decode(symbol uint32, r *bitReader) uint32 {
 		return symbol
 	}
 
+	return h.decodeSlow(symbol, r)
+}
+
+func (h hybridUint) decodeSlow(symbol uint32, r *bitReader) uint32 {
 	inToken := h.lsbInToken + h.msbInToken
 	nbits := (h.splitExponent - inToken + ((symbol - h.splitToken) >> inToken)) & 31
 	low := symbol & (1<<h.lsbInToken - 1)

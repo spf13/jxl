@@ -389,20 +389,66 @@ func (h *ansHistogram) lookup(idx uint32) (symbol, dist, offset uint32) {
 	return symbol, dist, offset
 }
 
+func ansRefill(r *bitReader, st uint32) uint32 {
+	if r.nbits < 16 {
+		r.refill()
+	}
+
+	st = st<<16 | uint32(r.buf&0xffff)
+	r.buf >>= 16
+	r.nbits = max(0, r.nbits-16)
+	r.read += 16
+
+	return st
+}
+
 func (h *ansHistogram) decode(r *bitReader, state *uint32) uint32 {
-	symbol, dist, offset := h.lookup(*state & 0xfff)
+	st := *state
+	if h.singleSymbol >= 0 && st >= 1<<16 {
+		return uint32(h.singleSymbol)
+	}
 
-	next := (*state >> logSumProbs) * dist
-	next += offset
+	symbol, dist, offset := h.lookup(st & 0xfff)
 
+	next := (st>>logSumProbs)*dist + offset
 	if next < 1<<16 {
-		next = next<<16 | uint32(r.peek(16))
-		r.consumeOpt(16)
+		next = ansRefill(r, next)
 	}
 
 	*state = next
 
 	return symbol
+}
+
+// decodeANSCluster decodes one hybrid-uint unsigned symbol from an already-resolved
+// ANS histogram and hybridUint config, returning (value, newState) by value so
+// state stays in a register across tight decode loops.
+func decodeANSCluster(ah *ansHistogram, hu *hybridUint, r *bitReader, st uint32) (uint32, uint32) {
+	if ah.singleSymbol >= 0 && st >= 1<<16 {
+		return hu.decode(uint32(ah.singleSymbol), r), st
+	}
+
+	idx := st & 0xfff
+	i := idx >> ah.logBucket
+	pos := idx & ah.bucketMask
+
+	b := ah.buckets[i]
+
+	var alias uint32
+	if pos >= uint32(b.aliasCutoff) {
+		alias = 1
+	}
+
+	dist := uint32(b.dist) ^ uint32(b.aliasDistXor)*alias
+	sym := uint32(b.aliasSymbol)*alias | i*(1-alias)
+	offset := uint32(b.aliasOffset)*alias + pos
+
+	st = (st>>logSumProbs)*dist + offset
+	if st < 1<<16 {
+		st = ansRefill(r, st)
+	}
+
+	return hu.decode(sym, r), st
 }
 
 type ansCodes struct {

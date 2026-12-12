@@ -497,7 +497,7 @@ func (f *frame) readQuantTable(r *bitReader, index, w, h int, globalTree *maTree
 	img.bitDepth = 8
 
 	for range 3 {
-		img.channels = append(img.channels, newModChannel(w, h, 0, 0))
+		img.channels = append(img.channels, &modChannel{w: w, h: h})
 	}
 
 	img.decodeStream(r, nil, globalTree, 1+3*f.hdr.numLFGroups()+index)

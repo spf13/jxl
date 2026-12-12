@@ -387,7 +387,7 @@ func (f *frame) decodeVarDCTLF(r *bitReader, g int, globalTree *maTree) {
 
 	for _, c := range [3]int{1, 0, 2} {
 		img.channels = append(img.channels,
-			newModChannel(rc.w>>v.hs[c], rc.h>>v.vs[c], 0, 0))
+			&modChannel{w: rc.w >> v.hs[c], h: rc.h >> v.vs[c]})
 	}
 
 	img.decodeStream(r, nil, globalTree, 1+g)
@@ -502,10 +502,10 @@ func (f *frame) decodeHFMetadata(r *bitReader, g int, globalTree *maTree) {
 
 	img.bitDepth = f.modular.bitDepth
 	img.channels = []*modChannel{
-		newModChannel(cw, ch, 3, 3),
-		newModChannel(cw, ch, 3, 3),
-		newModChannel(count, 2, 0, 0),
-		newModChannel(rc.w, rc.h, 0, 0),
+		{w: cw, h: ch, hshift: 3, vshift: 3},
+		{w: cw, h: ch, hshift: 3, vshift: 3},
+		{w: count, h: 2},
+		{w: rc.w, h: rc.h},
 	}
 
 	img.decodeStream(r, nil, globalTree, 1+2*f.hdr.numLFGroups()+g)
@@ -842,17 +842,44 @@ func (f *frame) decodeVarDCTGroup(w *worker, g int, readers []*bitReader) error 
 					order := ps.orders[shapeID*3+c]
 					cur := coeffs[c][offset : offset+numCoeffs]
 
-					for k := numBlocks; k < numCoeffs && nonzeros > 0; k++ {
-						ctx := histOffset + zeroDensityContext(nonzeros, k, logBlocks, prev)
-						coeff := p.sr.readSigned(&ps.hist, p.r, ctx) << p.shift
+					if !p.sr.useLZ77 && !ps.hist.usePrefix {
+						st := p.sr.ans.state
+						ctxMap := ps.hist.contextMap
+						ansHists := ps.hist.ans.histograms
+						uintCfgs := ps.hist.uintConfigs
+						shift := p.shift
+						br := p.r
 
-						prev = 0
-						if coeff != 0 {
-							prev = 1
+						for k := numBlocks; k < numCoeffs && nonzeros > 0; k++ {
+							ctx := histOffset + zeroDensityContext(nonzeros, k, logBlocks, prev)
+							cl := ctxMap[ctx]
+							var sym uint32
+							sym, st = decodeANSCluster(&ansHists[cl], &uintCfgs[cl], br, st)
+							coeff := unpackSigned(sym) << shift
+
+							prev = 0
+							if coeff != 0 {
+								prev = 1
+							}
+
+							nonzeros -= prev
+							cur[order[k]] += coeff
 						}
 
-						nonzeros -= prev
-						cur[order[k]] += coeff
+						p.sr.ans.state = st
+					} else {
+						for k := numBlocks; k < numCoeffs && nonzeros > 0; k++ {
+							ctx := histOffset + zeroDensityContext(nonzeros, k, logBlocks, prev)
+							coeff := p.sr.readSigned(&ps.hist, p.r, ctx) << p.shift
+
+							prev = 0
+							if coeff != 0 {
+								prev = 1
+							}
+
+							nonzeros -= prev
+							cur[order[k]] += coeff
+						}
 					}
 
 					if err := p.r.err(); err != nil {

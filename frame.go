@@ -410,19 +410,25 @@ func (g *groupScratch) reset() {
 	g.nchan = 0
 }
 
+func (g *groupScratch) allocData(n int) []int32 {
+	if g.used+n > len(g.data) {
+		g.data = append(g.data, make([]int32, g.used+n-len(g.data))...)
+	}
+
+	data := g.data[g.used : g.used+n : g.used+n]
+	g.used += n
+
+	clear(data)
+
+	return data
+}
+
 func (g *groupScratch) channel(w, h, hshift, vshift int) *modChannel {
 	if g.nchan == len(g.chans) {
 		g.chans = append(g.chans, modChannel{})
 	}
 
-	if g.used+w*h > len(g.data) {
-		g.data = append(g.data, make([]int32, g.used+w*h-len(g.data))...)
-	}
-
-	data := g.data[g.used : g.used+w*h : g.used+w*h]
-	g.used += w * h
-
-	clear(data)
+	data := g.allocData(w * h)
 
 	c := &g.chans[g.nchan]
 	g.nchan++
@@ -533,7 +539,7 @@ func (d *decoder) modularChannels(h *frameHeader) []*modChannel {
 			vs = int(h.maxvs - jpegVShift[h.jpegUpsampling[c]])
 		}
 
-		out = append(out, newModChannel(divCeil(w, 1<<hs), divCeil(hh, 1<<vs), hs, vs))
+		out = append(out, &modChannel{w: divCeil(w, 1<<hs), h: divCeil(hh, 1<<vs), hshift: hs, vshift: vs})
 	}
 
 	uw, uh := h.sizeUpsampled()
@@ -545,8 +551,9 @@ func (d *decoder) modularChannels(h *frameHeader) []*modChannel {
 			return nil
 		}
 
-		out = append(out, newModChannel(
-			divCeil(uw, int(ecups)), divCeil(uh, int(ecups)), shift, shift))
+		out = append(out, &modChannel{
+			w: divCeil(uw, int(ecups)), h: divCeil(uh, int(ecups)), hshift: shift, vshift: shift,
+		})
 	}
 
 	return out
