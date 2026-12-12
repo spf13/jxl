@@ -57,7 +57,7 @@ func inverseMoveToFront(v []uint8) {
 }
 
 func decodeContextMap(r *bitReader, numContexts int) []uint8 {
-	if numContexts <= 0 || numContexts > 1<<20 {
+	if numContexts <= 0 || numContexts > 1<<26 {
 		r.setErr(ErrInvalid)
 
 		return nil

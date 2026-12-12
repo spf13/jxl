@@ -624,13 +624,18 @@ func (f *frame) decodeHFGlobal(r *bitReader, globalTree *maTree) {
 	}
 
 	v.numHistograms = uint32(r.bits(ceilLog2(uint32(f.hdr.numGroups())))) + 1
-	if r.err() != nil || v.numHistograms > uint32(f.hdr.numGroups()) {
+	if r.err() != nil {
+		return
+	}
+
+	numAC := v.bctx.numACContexts()
+	if int64(v.numHistograms)*int64(numAC) > 1<<26 {
 		r.setErr(ErrInvalid)
 
 		return
 	}
 
-	numContexts := int(v.numHistograms) * v.bctx.numACContexts()
+	numContexts := int(v.numHistograms) * numAC
 
 	v.passes = make([]varDCTPass, f.hdr.pass.numPasses)
 
