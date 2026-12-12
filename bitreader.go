@@ -82,6 +82,9 @@ func (r *bitReader) bitsOpt(n int) uint64 {
 }
 
 func (r *bitReader) skip(n int) {
+	if n <= 0 {
+		return
+	}
 	if n <= r.nbits {
 		r.buf >>= n
 		r.nbits -= n

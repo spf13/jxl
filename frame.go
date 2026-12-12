@@ -66,6 +66,12 @@ func (d *decoder) readFrameHeader(r *bitReader) (*frame, error) {
 		return nil, err
 	}
 
+	if pw, ph := f.hdr.sizePadded(); f.hdr.encoding == encVarDCT {
+		if err := d.checkPaddedSize(pw, ph); err != nil {
+			return nil, err
+		}
+	}
+
 	f.toc.read(r, f.hdr.numTOCEntries())
 
 	if err := r.err(); err != nil {
@@ -147,7 +153,7 @@ func (d *decoder) decodeLFGlobal(f *frame, global *bitReader) error {
 	}
 
 	if f.hdr.flags&flagSplines != 0 {
-		f.splines.read(global, f.hdr.width*f.hdr.height)
+		f.splines.read(global, uint64(f.hdr.width)*uint64(f.hdr.height))
 
 		if err := global.err(); err != nil {
 			return err
@@ -440,6 +446,10 @@ func (f *frame) decodeGroup(w *worker, r *bitReader, rc rect, minShift, maxShift
 
 	for c := f.beginC; c < len(f.modular.channels); c++ {
 		fc := f.modular.channels[c]
+
+		if fc.hshift < 0 || fc.vshift < 0 {
+			return ErrInvalid
+		}
 
 		if shift := min(fc.hshift, fc.vshift); shift > maxShift || shift < minShift {
 			continue

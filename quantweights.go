@@ -506,6 +506,19 @@ func (f *frame) readQuantTable(r *bitReader, index, w, h int, globalTree *maTree
 		return nil
 	}
 
+	if len(img.channels) != 3 {
+		r.setErr(ErrInvalid)
+
+		return nil
+	}
+	for _, c := range img.channels {
+		if c.w != w || c.h != h {
+			r.setErr(ErrInvalid)
+
+			return nil
+		}
+	}
+
 	out := make([]int32, 3*w*h)
 	i := 0
 

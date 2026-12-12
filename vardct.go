@@ -396,6 +396,19 @@ func (f *frame) decodeVarDCTLF(r *bitReader, g int, globalTree *maTree) {
 		return
 	}
 
+	if len(img.channels) < 3 {
+		r.setErr(ErrInvalid)
+
+		return
+	}
+	for i, c := range [3]int{1, 0, 2} {
+		if img.channels[i].w < rc.w>>v.hs[c] || img.channels[i].h < rc.h>>v.vs[c] {
+			r.setErr(ErrInvalid)
+
+			return
+		}
+	}
+
 	invQuantLF := float32(globalScaleDenom) / (float32(v.quant.globalScale) * float32(v.quant.quantLF))
 
 	var fac [3]float32
@@ -501,6 +514,16 @@ func (f *frame) decodeHFMetadata(r *bitReader, g int, globalTree *maTree) {
 		return
 	}
 
+	if len(img.channels) < 4 ||
+		img.channels[0].w < cw || img.channels[0].h < ch ||
+		img.channels[1].w < cw || img.channels[1].h < ch ||
+		img.channels[2].w < count || img.channels[2].h < 2 ||
+		img.channels[3].w < rc.w || img.channels[3].h < rc.h {
+		r.setErr(ErrInvalid)
+
+		return
+	}
+
 	cx0, cy0 := rc.x0>>3, rc.y0>>3
 
 	for y := range ch {
@@ -561,6 +584,17 @@ func (f *frame) decodeHFMetadata(r *bitReader, g int, globalTree *maTree) {
 				return
 			}
 
+			for iy := range cy {
+				trow := (rc.y0+y+iy)*v.bw + rc.x0 + x
+				for ix := range cx {
+					if v.transform[trow+ix] != invalidTransform {
+						r.setErr(ErrInvalid)
+
+						return
+					}
+				}
+			}
+
 			num++
 
 			for iy := range cy {
@@ -590,6 +624,11 @@ func (f *frame) decodeHFGlobal(r *bitReader, globalTree *maTree) {
 	}
 
 	v.numHistograms = uint32(r.bits(ceilLog2(uint32(f.hdr.numGroups())))) + 1
+	if r.err() != nil || v.numHistograms > uint32(f.hdr.numGroups()) {
+		r.setErr(ErrInvalid)
+
+		return
+	}
 
 	numContexts := int(v.numHistograms) * v.bctx.numACContexts()
 
@@ -749,6 +788,9 @@ func (f *frame) decodeVarDCTGroup(w *worker, g int, readers []*bitReader) error 
 
 			numBlocks := cx * cy
 			numCoeffs := numBlocks * blockSize
+			if offset+numCoeffs > len(coeffs[0]) {
+				return ErrInvalid
+			}
 			logBlocks := ceilLog2(uint32(numBlocks))
 
 			rawQuant := uint32(v.rawQuant[pos])

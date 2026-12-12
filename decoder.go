@@ -145,6 +145,32 @@ func (d *decoder) checkFrameSize(w, h uint32) error {
 	return nil
 }
 
+func (d *decoder) checkPaddedSize(pw, ph int) error {
+	if pw <= 0 || ph <= 0 {
+		return ErrInvalid
+	}
+
+	if int64(pw) > (math.MaxInt>>6)/int64(ph) {
+		return ErrFrameTooLarge
+	}
+
+	area := int64(pw) * int64(ph)
+
+	lim := int64(d.opts.FrameSizeLimit)
+	if lim == 0 {
+		lim = DefaultFrameSizeLimit
+	}
+	if lim < 0 {
+		return nil
+	}
+
+	if lim <= math.MaxInt64/2 && area > max(lim*2, 1<<20) {
+		return ErrFrameTooLarge
+	}
+
+	return nil
+}
+
 func (d *decoder) checkFrameCount() error {
 	lim := d.opts.MaxFrames
 
@@ -558,6 +584,10 @@ func (d *decoder) renderFrame(f *frame, channels int) ([][]float32, error) {
 	}
 
 	if f.hdr.ftype == ftLF {
+		if len(planes) < 3 {
+			return nil, ErrInvalid
+		}
+
 		lf := &refFrame{w: w, h: h, planes: make([][]float32, 3)}
 
 		for i := range 3 {
@@ -582,8 +612,14 @@ func (d *decoder) renderFrame(f *frame, channels int) ([][]float32, error) {
 
 	switch {
 	case f.hdr.doYCbCr:
+		if len(planes) < 3 {
+			return nil, ErrInvalid
+		}
 		ycbcrToRGB(planes, w, h, d.threads)
 	case m.xybEncoded:
+		if len(planes) < 3 {
+			return nil, ErrInvalid
+		}
 		if err := d.xybToRGB(planes, w, h); err != nil {
 			return nil, err
 		}
@@ -685,9 +721,18 @@ func (d *decoder) toPlanes(f *frame, w, h int) ([][]float32, error) {
 				continue
 			}
 
+			if c >= len(f.modular.channels) {
+				return nil, ErrInvalid
+			}
+
 			ch, depth = f.modular.channels[c], m.depth
 		} else {
-			ch, depth = f.modular.channels[mbase+c-color], m.extraChannels[c-color].depth
+			mi := mbase + c - color
+			if mi >= len(f.modular.channels) {
+				return nil, ErrInvalid
+			}
+
+			ch, depth = f.modular.channels[mi], m.extraChannels[c-color].depth
 		}
 
 		if ch.w < w || ch.h < h {

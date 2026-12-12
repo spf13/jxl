@@ -255,11 +255,12 @@ func (r *exifReader) uint32(offset int) uint32 {
 }
 
 func (r *exifReader) readString(offset, maxLen int) string {
-	if offset < 0 || offset >= len(r.data) {
+	if offset < 0 || offset >= len(r.data) || maxLen <= 0 {
 		return ""
 	}
+	limit := offset + min(maxLen, len(r.data)-offset)
 	end := offset
-	for end < len(r.data) && end < offset+maxLen && r.data[end] != 0 {
+	for end < limit && r.data[end] != 0 {
 		end++
 	}
 
@@ -333,10 +334,11 @@ func eachEntry(r *exifReader, offset int, fn func(tag, dataType uint16, count ui
 		valueOffset := entry + 8
 
 		if getDataSize(dataType, count) > 4 {
-			valueOffset = int(r.uint32(valueOffset))
-			if valueOffset >= len(r.data) {
+			rawOff := r.uint32(valueOffset)
+			if uint64(rawOff) >= uint64(len(r.data)) {
 				continue
 			}
+			valueOffset = int(rawOff)
 		}
 
 		fn(tag, dataType, count, valueOffset)
@@ -465,7 +467,7 @@ func parseGPSSubIFD(r *exifReader, offset int, exif *Exif) {
 				}
 			}
 		case tagGPSAltitudeRef:
-			if dataType == typeUnsignedByte && valueOffset < len(r.data) {
+			if dataType == typeUnsignedByte && valueOffset >= 0 && valueOffset < len(r.data) {
 				altRef = r.data[valueOffset]
 			}
 		case tagGPSAltitude:

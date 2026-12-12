@@ -164,6 +164,12 @@ func huffBuild(r *bitReader, rootBits int, codeLengths []uint8) []huffEntry {
 		}
 	}
 
+	if sum == 0 {
+		r.setErr(ErrInvalid)
+
+		return nil
+	}
+
 	tableBits := rootBits
 	tableSize := 1 << tableBits
 	tablePos := 0
@@ -215,6 +221,12 @@ func huffBuild(r *bitReader, rootBits int, codeLengths []uint8) []huffEntry {
 				tableBits = huffNextTableBitSize(&counts, l, rootBits)
 				tableSize = 1 << tableBits
 				low = key & mask
+				if tablePos-int(low) > 0xffff {
+					r.setErr(ErrInvalid)
+
+					return nil
+				}
+
 				table[low].bits = uint8(tableBits + rootBits)
 				table[low].value = uint16(tablePos - int(low))
 
@@ -258,6 +270,10 @@ func huffCodeLengths(r *bitReader, clcl [codeLengthsCode]uint8, alSize int) []ui
 	lengths := make([]uint8, alSize)
 
 	for symbol < alSize && space > 0 {
+		if r.err() != nil {
+			return nil
+		}
+
 		e := table[r.peek(5)]
 		r.consume(int(e.bits))
 
@@ -296,6 +312,12 @@ func huffCodeLengths(r *bitReader, clcl [codeLengthsCode]uint8, alSize int) []ui
 		old := repeat
 
 		if repeat > 0 {
+			if repeat > alSize+2 {
+				r.setErr(ErrInvalid)
+
+				return nil
+			}
+
 			repeat -= 2
 			repeat <<= extraBits
 		}
@@ -303,7 +325,7 @@ func huffCodeLengths(r *bitReader, clcl [codeLengthsCode]uint8, alSize int) []ui
 		repeat += int(r.bits(extraBits)) + 3
 
 		delta := repeat - old
-		if symbol+delta > alSize {
+		if delta <= 0 || symbol+delta > alSize {
 			r.setErr(ErrInvalid)
 
 			return nil
@@ -456,6 +478,11 @@ func (h *huffmanCodes) read(r *bitReader, num int) {
 		h.tables[i].read(r, s)
 
 		if r.err() != nil {
+			return
+		}
+		if len(h.tables[i].entries) == 0 {
+			r.setErr(ErrInvalid)
+
 			return
 		}
 	}

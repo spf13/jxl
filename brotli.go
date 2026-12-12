@@ -124,6 +124,13 @@ type brotliBlock struct {
 // next switches to the block type the stream names, where zero repeats the
 // type before last and one follows on from the last.
 func (b *brotliBlock) next(r *bitReader) {
+	if b.num < 2 || len(b.types.entries) == 0 || len(b.lengths.entries) == 0 {
+		b.current = 0
+		b.count = 1 << 24
+
+		return
+	}
+
 	t := b.types.decode(r)
 
 	switch t {
@@ -273,6 +280,12 @@ func (d *brotliDecoder) metablock() (last, done bool) {
 
 	if uncompressed {
 		r.skip(r.toByte())
+
+		if length > r.left()/8 {
+			r.setErr(ErrInvalid)
+
+			return last, true
+		}
 
 		for range length {
 			d.out = append(d.out, byte(r.bits(8)))
@@ -550,6 +563,8 @@ func (d *brotliDecoder) commands(length int, literal, insert, distance *brotliBl
 	end := len(d.out) + length
 
 	for len(d.out) < end {
+		startPos, startOut := r.pos(), len(d.out)
+
 		if insert.count == 0 {
 			insert.next(r)
 		}
@@ -638,6 +653,12 @@ func (d *brotliDecoder) commands(length int, literal, insert, distance *brotliBl
 		}
 
 		if !d.copy(dist, roll, copyLen, end) {
+			return
+		}
+
+		if r.pos() == startPos && len(d.out) == startOut {
+			r.setErr(ErrInvalid)
+
 			return
 		}
 	}

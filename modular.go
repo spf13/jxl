@@ -233,6 +233,11 @@ func (m *modImage) checkEqual(r *bitReader, first, num int) bool {
 	return true
 }
 
+const (
+	maxModChannels    = 1 << 14
+	maxPaletteSamples = 1 << 22
+)
+
 func (m *modImage) metaPalette(r *bitReader, t *modTransform) {
 	begin := int(t.beginC)
 	num := int(t.numChannels)
@@ -244,6 +249,13 @@ func (m *modImage) metaPalette(r *bitReader, t *modTransform) {
 		return
 	}
 	if !m.checkEqual(r, begin, num) {
+		return
+	}
+
+	palW := uint64(t.numColors) + uint64(t.numDeltas)
+	if palW*uint64(num) > maxPaletteSamples {
+		r.setErr(ErrInvalid)
+
 		return
 	}
 
@@ -270,7 +282,7 @@ func (m *modImage) metaSqueeze(r *bitReader, params []squeezeParams) {
 		begin := int(p.beginC)
 		end := begin + int(p.numC) - 1
 
-		if p.numC == 0 || end >= len(m.channels) {
+		if p.numC == 0 || end >= len(m.channels) || len(m.channels)+int(p.numC) > maxModChannels {
 			r.setErr(ErrInvalid)
 
 			return
@@ -446,7 +458,7 @@ func (m *modImage) invSqueeze(r *bitReader, params []squeezeParams) {
 		begin := int(p.beginC)
 		end := begin + int(p.numC) - 1
 
-		if p.numC == 0 || end >= len(m.channels) {
+		if p.numC == 0 || end >= len(m.channels) || len(m.channels)+int(p.numC) > maxModChannels {
 			r.setErr(ErrInvalid)
 
 			return
