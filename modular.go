@@ -190,6 +190,27 @@ func defaultSqueezeParams(m *modImage) []squeezeParams {
 	return out
 }
 
+func (m *modImage) ensureData() {
+	for _, c := range m.channels {
+		n := c.w * c.h
+		if len(c.data) == n {
+			continue
+		}
+
+		if n == 0 {
+			c.data = nil
+
+			continue
+		}
+
+		if m.arena != nil {
+			c.data = m.arena.allocData(n)
+		} else {
+			c.data = make([]int32, n)
+		}
+	}
+}
+
 func (m *modImage) metaApply(r *bitReader, transforms []modTransform) {
 	for i := range transforms {
 		t := &transforms[i]
@@ -213,6 +234,8 @@ func (m *modImage) metaApply(r *bitReader, transforms []modTransform) {
 			return
 		}
 	}
+
+	m.ensureData()
 }
 
 func (m *modImage) checkEqual(r *bitReader, first, num int) bool {
@@ -233,6 +256,11 @@ func (m *modImage) checkEqual(r *bitReader, first, num int) bool {
 	return true
 }
 
+const (
+	maxModChannels    = 1 << 14
+	maxPaletteSamples = 1 << 22
+)
+
 func (m *modImage) metaPalette(r *bitReader, t *modTransform) {
 	begin := int(t.beginC)
 	num := int(t.numChannels)
@@ -244,6 +272,13 @@ func (m *modImage) metaPalette(r *bitReader, t *modTransform) {
 		return
 	}
 	if !m.checkEqual(r, begin, num) {
+		return
+	}
+
+	palW := uint64(t.numColors) + uint64(t.numDeltas)
+	if palW*uint64(num) > maxPaletteSamples {
+		r.setErr(ErrInvalid)
+
 		return
 	}
 
@@ -261,7 +296,7 @@ func (m *modImage) metaPalette(r *bitReader, t *modTransform) {
 
 	m.channels = append(m.channels[:begin+1], m.channels[end+1:]...)
 
-	palette := m.newChannel(int(t.numColors+t.numDeltas), num, -1, -1)
+	palette := &modChannel{w: int(palW), h: num, hshift: -1, vshift: -1}
 	m.channels = append([]*modChannel{palette}, m.channels...)
 }
 
@@ -270,7 +305,7 @@ func (m *modImage) metaSqueeze(r *bitReader, params []squeezeParams) {
 		begin := int(p.beginC)
 		end := begin + int(p.numC) - 1
 
-		if p.numC == 0 || end >= len(m.channels) {
+		if p.numC == 0 || end >= len(m.channels) || len(m.channels)+int(p.numC) > maxModChannels {
 			r.setErr(ErrInvalid)
 
 			return
@@ -314,9 +349,9 @@ func (m *modImage) metaSqueeze(r *bitReader, params []squeezeParams) {
 				ch.vshift++
 			}
 
-			ch.data = make([]int32, ch.w*ch.h)
+			ch.data = nil
 
-			res := m.newChannel(w, h, ch.hshift, ch.vshift)
+			res := &modChannel{w: w, h: h, hshift: ch.hshift, vshift: ch.vshift}
 			at := offset + (c - begin)
 
 			m.channels = append(m.channels, nil)
@@ -446,7 +481,7 @@ func (m *modImage) invSqueeze(r *bitReader, params []squeezeParams) {
 		begin := int(p.beginC)
 		end := begin + int(p.numC) - 1
 
-		if p.numC == 0 || end >= len(m.channels) {
+		if p.numC == 0 || end >= len(m.channels) || len(m.channels)+int(p.numC) > maxModChannels {
 			r.setErr(ErrInvalid)
 
 			return
@@ -502,8 +537,13 @@ func (m *modImage) invHSqueeze(in, res *modChannel) *modChannel {
 	overRows(m.threads, in.h, func(y0, y1 int) {
 		for y := y0; y < y1; y++ {
 			pres, pavg, pout := res.row(y), in.row(y), out.row(y)
+			rw := res.w
+			_ = pres[rw-1]
+			_ = pavg[in.w-1]
+			_ = pout[out.w-1]
 
-			for x := range res.w {
+			var left int32
+			for x := range rw {
 				avg := pavg[x]
 
 				nextAvg := avg
@@ -511,15 +551,16 @@ func (m *modImage) invHSqueeze(in, res *modChannel) *modChannel {
 					nextAvg = pavg[x+1]
 				}
 
-				left := avg
-				if x > 0 {
-					left = pout[(x<<1)-1]
+				if x == 0 {
+					left = avg
 				}
 
 				diff := pres[x] + smoothTendency(left, avg, nextAvg)
 				a := avg + diff/2
+				b := a - diff
 				pout[x<<1] = a
-				pout[(x<<1)+1] = a - diff
+				pout[(x<<1)+1] = b
+				left = b
 			}
 
 			if out.w&1 != 0 {
@@ -809,15 +850,37 @@ func (m *modImage) decodeChannel(r *bitReader, sr *symbolReader, tree *maTree,
 	}
 
 	props := scratch.grow(&scratch.props, max(256, numNonRefProperties+numRefs))
-	refs := scratch.grow(&scratch.refs, c.w*numRefs)
 	wp := &scratch.wp
 
-	wp.reset(wph, c.w)
+	if modularFastPath {
+		if root, used, wpLeaf, ok := channelSubtree(tree, chan_, streamID); ok {
+			needWP := tree.usesWP && (wpLeaf || used&(1<<wpProperty) != 0)
+			if needWP {
+				wp.reset(wph, c.w)
+			}
 
-	if modularFastPath && decodeChannelFast(r, sr, tree, c, chan_, streamID, wp, props) {
-		return
+			if used&^(1<<wpProperty) == 0 {
+				decodeChannelFast(r, sr, tree, c, root, needWP, wp, props)
+
+				return
+			}
+
+			needRefs := used >= 1<<numNonRefProperties
+			var refs []int32
+			if needRefs {
+				refs = scratch.grow(&scratch.refs, c.w*numRefs)
+			}
+
+			m.decodeChannelSubtree(r, sr, tree, c, chan_, streamID, root, needWP, needRefs, numRefs, wp, props, refs)
+
+			return
+		}
 	}
 
+	refs := scratch.grow(&scratch.refs, c.w*numRefs)
+	if tree.usesWP {
+		wp.reset(wph, c.w)
+	}
 	base := props[:numNonRefProperties:numNonRefProperties]
 
 	base[0] = int32(chan_)
@@ -960,20 +1023,94 @@ func channelSubtree(tree *maTree, chan_, streamID int) (root uint32, used uint64
 // and HF metadata. It skips the property vector and the reference
 // properties, and the weighted predictor too when nothing needs it (its
 // state is per channel). The arithmetic per sample is decodeChannel's, so
-// the output is identical. It reports false, having read nothing, when the
-// channel does not qualify.
+// the output is identical.
 func decodeChannelFast(r *bitReader, sr *symbolReader, tree *maTree, c *modChannel,
-	chan_, streamID int, wp *wpState, props []int32,
-) bool {
-	root, used, wpLeaf, ok := channelSubtree(tree, chan_, streamID)
-	if !ok || used&^(1<<wpProperty) != 0 {
-		return false
-	}
-
+	root uint32, needWP bool, wp *wpState, props []int32,
+) {
 	nodes := tree.nodes
-	needWP := tree.usesWP && (wpLeaf || used != 0)
 	leaf := &nodes[root]
 	single := leaf.property < 0
+	fastANS := !sr.useLZ77 && !tree.histograms.usePrefix
+
+	if single && !needWP && fastANS {
+		pred := leaf.predictor()
+		off := int64(leaf.val)
+		mul := int64(leaf.child)
+		cl := tree.histograms.contextMap[leaf.id]
+		ah := &tree.histograms.ans.histograms[cl]
+		hu := &tree.histograms.uintConfigs[cl]
+		st := sr.ans.state
+
+		if pred == predZero {
+			for y := range c.h {
+				row := c.row(y)
+				for x := range row {
+					var sym uint32
+					sym, st = decodeANSCluster(ah, hu, r, st)
+					row[x] = int32(off + mul*int64(unpackSigned(sym)))
+				}
+				if r.err() != nil {
+					sr.ans.state = st
+
+					return
+				}
+			}
+
+			sr.ans.state = st
+
+			return
+		}
+
+		for y := range c.h {
+			row := c.row(y)
+
+			rowTop, rowTopTop := row, row
+			if y > 0 {
+				rowTop = c.row(y - 1)
+			}
+			if y > 1 {
+				rowTopTop = c.row(y - 2)
+			}
+
+			for x := range c.w {
+				var d predData
+
+				if y > 1 && x > 1 && x+2 < c.w {
+					d = predData{
+						left:          row[x-1],
+						top:           rowTop[x],
+						topleft:       rowTop[x-1],
+						topright:      rowTop[x+1],
+						leftleft:      row[x-2],
+						toptop:        rowTopTop[x],
+						toprightright: rowTop[x+2],
+					}
+				} else {
+					d = predictionAt(c, x, y)
+				}
+
+				guess := predictOne(pred, d, 0) + off
+				var sym uint32
+				sym, st = decodeANSCluster(ah, hu, r, st)
+				row[x] = int32(guess + mul*int64(unpackSigned(sym)))
+			}
+
+			if r.err() != nil {
+				sr.ans.state = st
+
+				return
+			}
+		}
+
+		sr.ans.state = st
+
+		return
+	}
+
+	ctxMap := tree.histograms.contextMap
+	ansHists := tree.histograms.ans.histograms
+	uintCfgs := tree.histograms.uintConfigs
+	st := sr.ans.state
 
 	for y := range c.h {
 		row := c.row(y)
@@ -1030,7 +1167,17 @@ func decodeChannelFast(r *bitReader, sr *symbolReader, tree *maTree, c *modChann
 			}
 
 			guess := predictOne(n.predictor(), d, wpPred) + int64(n.val)
-			dec := sr.readSigned(&tree.histograms, r, int(n.id))
+
+			var dec int32
+			if fastANS {
+				cl := ctxMap[n.id]
+				var sym uint32
+				sym, st = decodeANSCluster(&ansHists[cl], &uintCfgs[cl], r, st)
+				dec = unpackSigned(sym)
+			} else {
+				dec = sr.readSigned(&tree.histograms, r, int(n.id))
+			}
+
 			val := int32(guess + int64(n.child)*int64(dec))
 
 			if needWP {
@@ -1041,11 +1188,148 @@ func decodeChannelFast(r *bitReader, sr *symbolReader, tree *maTree, c *modChann
 		}
 
 		if r.err() != nil {
-			return true
+			if fastANS {
+				sr.ans.state = st
+			}
+
+			return
 		}
 	}
 
-	return true
+	if fastANS {
+		sr.ans.state = st
+	}
+}
+
+// decodeChannelSubtree decodes a general modular channel whose per-channel
+// subtree fits in channelSubtree. It starts each pixel's walk at root, skips
+// unused weighted-predictor and prev-channel reference work, and keeps ANS
+// state in a local variable when neither LZ77 nor prefix codes are active.
+func (m *modImage) decodeChannelSubtree(r *bitReader, sr *symbolReader, tree *maTree,
+	c *modChannel, chan_, streamID int, root uint32, needWP, needRefs bool, numRefs int,
+	wp *wpState, props, refs []int32,
+) {
+	nodes := tree.nodes
+	base := props[:numNonRefProperties:numNonRefProperties]
+	base[0] = int32(chan_)
+	base[1] = int32(streamID)
+
+	fastANS := !sr.useLZ77 && !tree.histograms.usePrefix
+	ctxMap := tree.histograms.contextMap
+	ansHists := tree.histograms.ans.histograms
+	uintCfgs := tree.histograms.uintConfigs
+	st := sr.ans.state
+
+	for y := range c.h {
+		if needRefs {
+			m.precomputeReferences(chan_, y, refs, numRefs)
+		}
+
+		prevGrad := int32(0)
+		base[2] = int32(y)
+
+		row := c.row(y)
+
+		rowTop, rowTopTop := row, row
+		if y > 0 {
+			rowTop = c.row(y - 1)
+		}
+		if y > 1 {
+			rowTopTop = c.row(y - 2)
+		}
+
+		for x := range c.w {
+			var d predData
+
+			if y > 1 && x > 1 && x+2 < c.w {
+				d = predData{
+					left:          row[x-1],
+					top:           rowTop[x],
+					topleft:       rowTop[x-1],
+					topright:      rowTop[x+1],
+					leftleft:      row[x-2],
+					toptop:        rowTopTop[x],
+					toprightright: rowTop[x+2],
+				}
+			} else {
+				d = predictionAt(c, x, y)
+			}
+
+			grad := d.left + d.top - d.topleft
+			base[3] = int32(x)
+			base[4] = absInt32(d.top)
+			base[5] = absInt32(d.left)
+			base[6] = d.top
+			base[7] = d.left
+			base[8] = d.left - prevGrad
+			base[9] = grad
+			base[10] = d.left - d.topleft
+			base[11] = d.topleft - d.top
+			base[12] = d.top - d.topright
+			base[13] = d.top - d.toptop
+			base[14] = d.left - d.leftleft
+			prevGrad = grad
+
+			var wpPred int64
+
+			if needWP {
+				var wpProp int32
+
+				wpPred, wpProp = wp.predictAndProperty(x, y, &d)
+				base[wpProperty] = wpProp
+			}
+
+			if needRefs {
+				copy(props[numNonRefProperties:numNonRefProperties+numRefs], refs[x*numRefs:])
+			}
+
+			i := root
+			var leaf *treeNode
+			for {
+				leaf = &nodes[i]
+				if leaf.property < 0 {
+					break
+				}
+
+				i = leaf.child
+				if props[leaf.property] <= leaf.val {
+					i++
+				}
+			}
+
+			guess := predictOne(leaf.predictor(), d, wpPred) + int64(leaf.val)
+
+			var dec int32
+			if fastANS {
+				cl := ctxMap[leaf.id]
+				var sym uint32
+				sym, st = decodeANSCluster(&ansHists[cl], &uintCfgs[cl], r, st)
+				dec = unpackSigned(sym)
+			} else {
+				dec = sr.readSigned(&tree.histograms, r, int(leaf.id))
+			}
+
+			val := int32(guess + int64(leaf.child)*int64(dec))
+
+			if needWP {
+				wp.updateErrors(val, x, y)
+			}
+
+			row[x] = val
+		}
+
+		if r.err() != nil {
+			if fastANS {
+				sr.ans.state = st
+			}
+
+			return
+		}
+	}
+
+	if fastANS {
+		sr.ans.state = st
+	}
 }
 
 const (

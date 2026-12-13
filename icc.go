@@ -48,11 +48,16 @@ func iccVarint(next func() (uint8, bool)) (uint64, bool) {
 		value |= uint64(b&0x7f) << shift
 
 		if b&0x80 == 0 {
-			break
+			return value, true
 		}
 	}
 
-	return value, true
+	b, ok := next()
+	if !ok || b&0x80 != 0 || b > 1 {
+		return 0, false
+	}
+
+	return value | uint64(b)<<63, true
 }
 
 func (s *iccStream) varint() (uint64, bool) { return iccVarint(s.byteAt) }
@@ -277,7 +282,7 @@ func decodeICC(encoded []byte) ([]byte, bool) {
 		return nil, false
 	}
 
-	if uint64(data.pos)+commandsSize > uint64(len(encoded)) ||
+	if commandsSize > uint64(data.left()) ||
 		outputSize > 1<<28 || outputSize+65536 < uint64(len(encoded)) {
 		return nil, false
 	}
@@ -296,7 +301,15 @@ func decodeICC(encoded []byte) ([]byte, bool) {
 		return nil, false
 	}
 
-	profile := make([]byte, 0, outputSize)
+	// Upper bound on bytes all remaining commands and data can ever emit:
+	// header (<=128) + tag count (4) + at most 36 bytes per command byte
+	// + at most 20 bytes per remaining data byte.
+	maxEmit := uint64(iccHeaderSize+4) + 36*uint64(len(raw)) + 20*uint64(data.left())
+	if outputSize > maxEmit {
+		return nil, false
+	}
+
+	profile := make([]byte, 0, headerSize)
 	for i, e := range headerData {
 		profile = append(profile, iccPredictHeader(profile, headerData, i, uint32(outputSize))+e)
 	}
@@ -305,19 +318,20 @@ func decodeICC(encoded []byte) ([]byte, bool) {
 		return profile, true
 	}
 
-	out := &iccWriter{buf: make([]byte, outputSize), pos: iccHeaderSize}
-	copy(out.buf, profile)
-
 	v, ok := cmds.varint()
 	if !ok {
 		return nil, false
 	}
 
+	if v >= 1 && (outputSize-iccHeaderSize)/12 < v-1 {
+		return nil, false
+	}
+
+	out := &iccWriter{buf: make([]byte, outputSize), pos: iccHeaderSize}
+	copy(out.buf, profile)
+
 	if v >= 1 {
 		numTags := v - 1
-		if (outputSize-iccHeaderSize)/12 < numTags {
-			return nil, false
-		}
 
 		if !out.writeU32(uint32(numTags)) {
 			return nil, false
@@ -380,7 +394,7 @@ func iccTagList(data, cmds *iccStream, out *iccWriter, numTags uint32, outputSiz
 
 		if command&64 != 0 {
 			v, ok := cmds.varint()
-			if !ok {
+			if !ok || v > outputSize {
 				return false
 			}
 
@@ -392,7 +406,7 @@ func iccTagList(data, cmds *iccStream, out *iccWriter, numTags uint32, outputSiz
 		switch {
 		case command&128 != 0:
 			v, ok := cmds.varint()
-			if !ok {
+			if !ok || v > outputSize {
 				return false
 			}
 
@@ -500,14 +514,11 @@ func iccPredictCommand(data, cmds *iccStream, out *iccWriter) bool {
 
 	if flags&16 != 0 {
 		v, ok := cmds.varint()
-		if !ok {
+		if !ok || v < uint64(width) || v > uint64(out.pos)/4 {
 			return false
 		}
 
 		stride = int(v)
-		if stride < width {
-			return false
-		}
 	}
 
 	if stride*4 >= out.pos {
@@ -515,7 +526,7 @@ func iccPredictCommand(data, cmds *iccStream, out *iccWriter) bool {
 	}
 
 	n, ok := cmds.varint()
-	if !ok {
+	if !ok || n > uint64(data.left()) {
 		return false
 	}
 

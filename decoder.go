@@ -30,11 +30,6 @@ type decoder struct {
 	frames     int
 	preview    bool
 	workers    []worker
-
-	// emitPlanes, when set, receives a displayed frame's planes directly
-	// whenever planesImage can convert them, skipping the interleaved
-	// float buffer decodeFrames otherwise builds for emit.
-	emitPlanes func(planes [][]float32, delay float64) (bool, error)
 }
 
 func newDecoder(r io.Reader, o Options) (*decoder, error) {
@@ -150,6 +145,32 @@ func (d *decoder) checkFrameSize(w, h uint32) error {
 	return nil
 }
 
+func (d *decoder) checkPaddedSize(pw, ph int) error {
+	if pw <= 0 || ph <= 0 {
+		return ErrInvalid
+	}
+
+	if int64(pw) > (math.MaxInt>>6)/int64(ph) {
+		return ErrFrameTooLarge
+	}
+
+	area := int64(pw) * int64(ph)
+
+	lim := int64(d.opts.FrameSizeLimit)
+	if lim == 0 {
+		lim = DefaultFrameSizeLimit
+	}
+	if lim < 0 {
+		return nil
+	}
+
+	if lim <= math.MaxInt64/2 && area > max(lim*2, 1<<20) {
+		return ErrFrameTooLarge
+	}
+
+	return nil
+}
+
 func (d *decoder) checkFrameCount() error {
 	lim := d.opts.MaxFrames
 
@@ -198,20 +219,8 @@ func decodeAll(r io.Reader, o Options) (*JXL, error) {
 
 	out := &JXL{Loops: d.loops(), Color: d.colorInfo()}
 
-	d.emitPlanes = func(p [][]float32, delay float64) (bool, error) {
-		out.Image = append(out.Image, d.planesImage(p))
-		out.Delay = append(out.Delay, delay)
-
-		return true, nil
-	}
-
-	err = d.decodeFrames(true, func(s []float32, delay float64) (bool, error) {
-		img, err := d.toImage(s)
-		if err != nil {
-			return false, err
-		}
-
-		out.Image = append(out.Image, img)
+	err = d.decodeFrames(func(planes [][]float32, delay float64) (bool, error) {
+		out.Image = append(out.Image, d.toImage(planes))
 		out.Delay = append(out.Delay, delay)
 
 		return true, nil
@@ -231,16 +240,10 @@ func decodeFirst(r io.Reader, o Options) (image.Image, ColorInfo, error) {
 
 	var img image.Image
 
-	d.emitPlanes = func(p [][]float32, _ float64) (bool, error) {
-		img = d.planesImage(p)
+	err = d.decodeFrames(func(planes [][]float32, _ float64) (bool, error) {
+		img = d.toImage(planes)
 
 		return false, nil
-	}
-
-	err = d.decodeFrames(true, func(s []float32, _ float64) (bool, error) {
-		img, err = d.toImage(s)
-
-		return false, err
 	})
 	if err != nil {
 		return nil, ColorInfo{}, err
@@ -292,8 +295,8 @@ func (d *decoder) floats() (*Float, error) {
 	w, h, channels := d.outputSize()
 	fl := &Float{Width: w, Height: h, Channels: channels, Color: d.colorInfo()}
 
-	err := d.decodeFrames(false, func(s []float32, _ float64) (bool, error) {
-		fl.Frames = append(fl.Frames, s)
+	err := d.decodeFrames(func(planes [][]float32, _ float64) (bool, error) {
+		fl.Frames = append(fl.Frames, d.interleave(planes))
 
 		return true, nil
 	})
@@ -356,7 +359,7 @@ func (d *decoder) loops() int {
 	return int(d.hdr.meta.anim.numLoops)
 }
 
-func (d *decoder) decodeFrames(reuse bool, emit func(samples []float32, delay float64) (bool, error)) error {
+func (d *decoder) decodeFrames(emit func(planes [][]float32, delay float64) (bool, error)) error {
 	m := &d.hdr.meta
 
 	if m.havePreview {
@@ -366,11 +369,9 @@ func (d *decoder) decodeFrames(reuse bool, emit func(samples []float32, delay fl
 	}
 
 	w, h := int(d.hdr.size.xsize), int(d.hdr.size.ysize)
-	ow, _, channels := d.outputSize()
+	_, _, channels := d.outputSize()
 
 	b := d.newBlender()
-
-	var interleaved []float32
 
 	emitted := 0
 
@@ -436,65 +437,10 @@ func (d *decoder) decodeFrames(reuse bool, emit func(samples []float32, delay fl
 			d.release(old, result)
 		}
 
-		if (f.hdr.isLast || f.hdr.duration > 0) && d.emitPlanes != nil && d.planesDirect() {
-			emitted++
-
-			more, err := d.emitPlanes(result.planes, f.hdr.delay(&m.anim))
-
-			d.release(result, nil)
-
-			if err != nil || !more {
-				return err
-			}
-
-			if f.hdr.isLast {
-				break
-			}
-
-			continue
-		}
-
 		if f.hdr.isLast || f.hdr.duration > 0 {
-			if !reuse || interleaved == nil {
-				interleaved = make([]float32, w*h*channels)
-			}
-
-			if m.orient == orIdentity {
-				overRows(d.threads, h, func(y0, y1 int) {
-					lo, hi := y0*w, y1*w
-
-					if channels == 1 {
-						copy(interleaved[lo:hi], result.planes[0][lo:hi])
-
-						return
-					}
-
-					for i := lo; i < hi; i++ {
-						dst := interleaved[i*channels : (i+1)*channels]
-
-						for c, p := range result.planes {
-							dst[c] = p[i]
-						}
-					}
-				})
-			} else {
-				overRows(d.threads, h, func(y0, y1 int) {
-					for y := y0; y < y1; y++ {
-						for x := range w {
-							ox, oy := m.orient.displayPixel(x, y, w, h)
-							dst := (oy*ow + ox) * channels
-
-							for c := range channels {
-								interleaved[dst+c] = result.planes[c][y*w+x]
-							}
-						}
-					}
-				})
-			}
-
 			emitted++
 
-			more, err := emit(interleaved, f.hdr.delay(&m.anim))
+			more, err := emit(result.planes, f.hdr.delay(&m.anim))
 			if err != nil {
 				d.release(result, nil)
 
@@ -656,6 +602,10 @@ func (d *decoder) renderFrame(f *frame, channels int) ([][]float32, error) {
 	}
 
 	if f.hdr.ftype == ftLF {
+		if len(planes) < 3 {
+			return nil, ErrInvalid
+		}
+
 		lf := &refFrame{w: w, h: h, planes: make([][]float32, 3)}
 
 		for i := range 3 {
@@ -680,8 +630,14 @@ func (d *decoder) renderFrame(f *frame, channels int) ([][]float32, error) {
 
 	switch {
 	case f.hdr.doYCbCr:
+		if len(planes) < 3 {
+			return nil, ErrInvalid
+		}
 		ycbcrToRGB(planes, w, h, d.threads)
 	case m.xybEncoded:
+		if len(planes) < 3 {
+			return nil, ErrInvalid
+		}
 		if err := d.xybToRGB(planes, w, h); err != nil {
 			return nil, err
 		}
@@ -783,9 +739,18 @@ func (d *decoder) toPlanes(f *frame, w, h int) ([][]float32, error) {
 				continue
 			}
 
+			if c >= len(f.modular.channels) {
+				return nil, ErrInvalid
+			}
+
 			ch, depth = f.modular.channels[c], m.depth
 		} else {
-			ch, depth = f.modular.channels[mbase+c-color], m.extraChannels[c-color].depth
+			mi := mbase + c - color
+			if mi >= len(f.modular.channels) {
+				return nil, ErrInvalid
+			}
+
+			ch, depth = f.modular.channels[mi], m.extraChannels[c-color].depth
 		}
 
 		if ch.w < w || ch.h < h {
@@ -997,113 +962,80 @@ func decodeConfig(data []byte) (image.Config, error) {
 	return image.Config{Width: w, Height: h, ColorModel: d.hdr.meta.colorModel()}, nil
 }
 
-// planesDirect reports whether planesImage can build the output image
-// straight from the frame planes: no extra channels (so no alpha, spot
-// colours or black) and no orientation change.
-func (d *decoder) planesDirect() bool {
+func (d *decoder) interleave(planes [][]float32) []float32 {
 	m := &d.hdr.meta
+	w, h := int(d.hdr.size.xsize), int(d.hdr.size.ysize)
+	ow, _, channels := d.outputSize()
 
-	return len(m.extraChannels) == 0 && m.orient == orIdentity
-}
+	interleaved := make([]float32, w*h*channels)
 
-// planesImage converts the planes of a frame that passes planesDirect to
-// the image toImage would build from the same samples interleaved.
-func (d *decoder) planesImage(planes [][]float32) image.Image {
-	m := &d.hdr.meta
-	w, h, _ := d.outputSize()
-	rect := image.Rect(0, 0, w, h)
-	deep := m.deepOutput()
+	if m.orient == orIdentity {
+		overRows(d.threads, h, func(y0, y1 int) {
+			lo, hi := y0*w, y1*w
+			if lo >= hi {
+				return
+			}
 
-	if m.color.space == csGray {
-		src := planes[0]
+			switch channels {
+			case 1:
+				copy(interleaved[lo:hi], planes[0][lo:hi])
+			case 3:
+				p0 := planes[0][lo:hi]
+				p1 := planes[1][lo:hi]
+				p2 := planes[2][lo:hi]
+				dst := interleaved[lo*3 : hi*3]
+				_ = dst[len(p0)*3-1]
+				_ = p1[len(p0)-1]
+				_ = p2[len(p0)-1]
 
-		if !deep {
-			img := image.NewGray(rect)
+				for i, v0 := range p0 {
+					j := i * 3
+					dst[j] = v0
+					dst[j+1] = p1[i]
+					dst[j+2] = p2[i]
+				}
+			case 4:
+				p0 := planes[0][lo:hi]
+				p1 := planes[1][lo:hi]
+				p2 := planes[2][lo:hi]
+				p3 := planes[3][lo:hi]
+				dst := interleaved[lo*4 : hi*4]
+				_ = dst[len(p0)*4-1]
+				_ = p1[len(p0)-1]
+				_ = p2[len(p0)-1]
+				_ = p3[len(p0)-1]
 
-			overRows(d.threads, h, func(y0, y1 int) {
-				for y := y0; y < y1; y++ {
-					row := src[y*w:][:w]
-					p := img.Pix[y*img.Stride:][:w]
+				for i, v0 := range p0 {
+					j := i * 4
+					dst[j] = v0
+					dst[j+1] = p1[i]
+					dst[j+2] = p2[i]
+					dst[j+3] = p3[i]
+				}
+			default:
+				for i := lo; i < hi; i++ {
+					dst := interleaved[i*channels : (i+1)*channels]
 
-					for x, v := range row {
-						p[x] = to8(v)
+					for c, p := range planes {
+						dst[c] = p[i]
 					}
 				}
-			})
-
-			return img
-		}
-
-		img := image.NewGray16(rect)
-
+			}
+		})
+	} else {
 		overRows(d.threads, h, func(y0, y1 int) {
 			for y := y0; y < y1; y++ {
-				row := src[y*w:][:w]
-				p := img.Pix[y*img.Stride:][:2*w]
+				for x := range w {
+					ox, oy := m.orient.displayPixel(x, y, w, h)
+					dst := (oy*ow + ox) * channels
 
-				for x, v := range row {
-					u := to16(v)
-					p[x*2] = uint8(u >> 8)
-					p[x*2+1] = uint8(u)
+					for c := range channels {
+						interleaved[dst+c] = planes[c][y*w+x]
+					}
 				}
 			}
 		})
-
-		return img
 	}
 
-	r, g, b := planes[0], planes[1], planes[2]
-
-	if !deep {
-		img := image.NewNRGBA(rect)
-
-		overRows(d.threads, h, func(y0, y1 int) {
-			for y := y0; y < y1; y++ {
-				nrgba8Row(img.Pix[y*img.Stride:][:4*w], r[y*w:][:w], g[y*w:][:w], b[y*w:][:w])
-			}
-		})
-
-		return img
-	}
-
-	img := image.NewNRGBA64(rect)
-
-	overRows(d.threads, h, func(y0, y1 int) {
-		for y := y0; y < y1; y++ {
-			rr, gr, br := r[y*w:][:w], g[y*w:][:w], b[y*w:][:w]
-			p := img.Pix[y*img.Stride:][:8*w]
-
-			for x := range rr {
-				q := p[x*8 : x*8+8 : x*8+8]
-
-				for c, v := range [3]float32{rr[x], gr[x], br[x]} {
-					u := to16(v)
-					q[c*2] = uint8(u >> 8)
-					q[c*2+1] = uint8(u)
-				}
-
-				q[6], q[7] = 0xff, 0xff
-			}
-		}
-	})
-
-	return img
-}
-
-// nrgba8Row writes one row of opaque 8-bit NRGBA from three planes.
-func nrgba8Row(p []uint8, rr, gr, br []float32) {
-	x := 0
-
-	if n := len(rr) &^ 7; nrgba8Asm != nil && n > 0 {
-		nrgba8Asm(&rr[0], &gr[0], &br[0], &p[0], n)
-		x = n
-	}
-
-	for ; x < len(rr); x++ {
-		q := p[x*4 : x*4+4 : x*4+4]
-		q[0] = to8(rr[x])
-		q[1] = to8(gr[x])
-		q[2] = to8(br[x])
-		q[3] = 255
-	}
+	return interleaved
 }

@@ -61,19 +61,26 @@ func absInt64(v int64) int64 {
 }
 
 func predictOne(p uint8, d predData, wp int64) int64 {
-	switch p {
-	case predZero:
+	if p == predWeighted {
+		return wp
+	}
+	if p == predZero {
 		return 0
+	}
+
+	return predictOneSlow(p, d)
+}
+
+func predictOneSlow(p uint8, d predData) int64 {
+	switch p {
+	case predGradient:
+		return clampedGradient(int64(d.left), int64(d.top), int64(d.topleft))
 	case predWest:
 		return int64(d.left)
 	case predNorth:
 		return int64(d.top)
 	case predSelect:
 		return predSelectOne(int64(d.left), int64(d.top), int64(d.topleft))
-	case predGradient:
-		return clampedGradient(int64(d.left), int64(d.top), int64(d.topleft))
-	case predWeighted:
-		return wp
 	case predWestWest:
 		return int64(d.leftleft)
 	case predNorthEast:
@@ -184,46 +191,51 @@ func errorWeight(err, w uint32) uint32 {
 		shift = 0
 	}
 
-	return 4 + ((w * divLookup[err>>shift]) >> shift)
+	return 4 + ((w * divLookup[(err>>shift)&63]) >> shift)
 }
 
 func (s *wpState) predictAndProperty(x, y int, d *predData) (int64, int32) {
-	curRow, prevRow := s.xsize+1, 0
+	xsize := s.xsize
+	curRow, prevRow := xsize+1, 0
 	if y&1 != 0 {
-		curRow, prevRow = 0, s.xsize+1
+		curRow, prevRow = 0, xsize+1
 	}
 
 	posNE := x
-	if x+1 < s.xsize {
+	if x+1 < xsize {
 		posNE = x + 1
 	}
 
 	posNW := max(x-1, 0)
 
-	errN := &s.predErrors[prevRow+x]
-	errNE := &s.predErrors[prevRow+posNE]
-	errNW := &s.predErrors[prevRow+posNW]
+	prevPE := s.predErrors[prevRow : prevRow+xsize+1]
+	errN := &prevPE[x]
+	errNE := &prevPE[posNE]
+	errNW := &prevPE[posNW]
 
-	var wt [4]uint32
-	for i := range wt {
-		e := errN[i] + errNE[i] + errNW[i]
-		wt[i] = errorWeight(e, s.w[i])
-	}
+	wt0 := errorWeight(errN[0]+errNE[0]+errNW[0], s.w[0])
+	wt1 := errorWeight(errN[1]+errNE[1]+errNW[1], s.w[1])
+	wt2 := errorWeight(errN[2]+errNE[2]+errNW[2], s.w[2])
+	wt3 := errorWeight(errN[3]+errNE[3]+errNW[3], s.w[3])
 
-	teW := int64(s.errors[curRow+x])
-	teN := int64(s.errors[prevRow+1+x])
-	teNW := int64(s.errors[prevRow+1+posNW])
-	teNE := int64(s.errors[prevRow+1+posNE])
+	curErr := s.errors[curRow : curRow+xsize+1]
+	prevErr := s.errors[prevRow : prevRow+xsize+1]
+
+	teW := int64(curErr[x])
+	teN := int64(prevErr[1+x])
+	teNW := int64(prevErr[1+posNW])
+	teNE := int64(prevErr[1+posNE])
 	sumWN := teN + teW
 
 	p := teW
-	if absInt64(teN) > absInt64(p) {
-		p = teN
+	ap := absInt64(p)
+	if a := absInt64(teN); a > ap {
+		p, ap = teN, a
 	}
-	if absInt64(teNW) > absInt64(p) {
-		p = teNW
+	if a := absInt64(teNW); a > ap {
+		p, ap = teNW, a
 	}
-	if absInt64(teNE) > absInt64(p) {
+	if absInt64(teNE) > ap {
 		p = teNE
 	}
 
@@ -239,18 +251,19 @@ func (s *wpState) predictAndProperty(x, y int, d *predData) (int64, int32) {
 	p3 := n - ((teNW*s.p3c[0] + teN*s.p3c[1] + teNE*s.p3c[2] +
 		(nn-n)*s.p3c[3] + (nw-w)*s.p3c[4]) >> 5)
 
-	total := uint64(wt[0]) + uint64(wt[1]) + uint64(wt[2]) + uint64(wt[3])
+	total := uint64(wt0) + uint64(wt1) + uint64(wt2) + uint64(wt3)
 	logWeight := uint32(bits.Len64(total) - 1)
+	sh := logWeight - 4
 
-	w0s := int64(wt[0] >> (logWeight - 4))
-	w1s := int64(wt[1] >> (logWeight - 4))
-	w2s := int64(wt[2] >> (logWeight - 4))
-	w3s := int64(wt[3] >> (logWeight - 4))
+	w0s := int64(wt0 >> sh)
+	w1s := int64(wt1 >> sh)
+	w2s := int64(wt2 >> sh)
+	w3s := int64(wt3 >> sh)
 
 	weightSum := w0s + w1s + w2s + w3s
 	sum := (weightSum >> 1) - 1 + w0s*p0 + w1s*p1 + w2s*p2 + w3s*p3
 
-	pred := (sum * int64(divLookup[weightSum-1])) >> 24
+	pred := (sum * int64(divLookup[(weightSum-1)&63])) >> 24
 
 	if ((teN ^ teW) | (teN ^ teNW)) <= 0 {
 		mx := max(w, max(ne, n))
@@ -265,23 +278,25 @@ func (s *wpState) predictAndProperty(x, y int, d *predData) (int64, int32) {
 }
 
 func (s *wpState) updateErrors(correct int32, x, y int) {
-	curRow, prevRow := s.xsize+1, 0
+	xsize := s.xsize
+	curRow, prevRow := xsize+1, 0
 	if y&1 != 0 {
-		curRow, prevRow = 0, s.xsize+1
+		curRow, prevRow = 0, xsize+1
 	}
 
 	val := int64(correct) << predExtraBits
 	s.errors[curRow+x+1] = int32(s.pred - val)
 
-	var errs [4]uint32
-	for i := range errs {
-		errs[i] = uint32((absInt64(s.prediction[i]-val) + predictionRound) >> predExtraBits)
-	}
+	e0 := uint32((absInt64(s.prediction[0]-val) + predictionRound) >> predExtraBits)
+	e1 := uint32((absInt64(s.prediction[1]-val) + predictionRound) >> predExtraBits)
+	e2 := uint32((absInt64(s.prediction[2]-val) + predictionRound) >> predExtraBits)
+	e3 := uint32((absInt64(s.prediction[3]-val) + predictionRound) >> predExtraBits)
 
-	s.predErrors[curRow+x] = errs
+	s.predErrors[curRow+x] = [4]uint32{e0, e1, e2, e3}
 
 	prev := &s.predErrors[prevRow+x+1]
-	for i := range errs {
-		prev[i] += errs[i]
-	}
+	prev[0] += e0
+	prev[1] += e1
+	prev[2] += e2
+	prev[3] += e3
 }

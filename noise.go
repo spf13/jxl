@@ -25,16 +25,20 @@ func (n *noiseParams) zero() bool {
 func (n *noiseParams) strength(vx float32) float32 {
 	const scale = float32(len(n.lut) - 2)
 
-	sv := max(0, vx*scale)
+	sv := vx * scale
+	if !(sv >= 0) {
+		return min(max(n.lut[0], 0), 1)
+	}
+
+	if sv >= scale+1 {
+		return min(max(n.lut[len(n.lut)-1], 0), 1)
+	}
 
 	floor := float32(math.Floor(float64(sv)))
 	frac := sv - floor
+	idx := min(max(int(floor), 0), len(n.lut)-2)
 
-	if sv >= scale+1 {
-		floor, frac = scale, 1
-	}
-
-	lo, hi := n.lut[int(floor)], n.lut[int(floor)+1]
+	lo, hi := n.lut[idx], n.lut[idx+1]
 
 	return min(max((hi-lo)*frac+lo, 0), 1)
 }
@@ -166,7 +170,7 @@ func convolveNoise(src []float32, w, h int) []float32 {
 }
 
 func (d *decoder) addNoise(f *frame, planes [][]float32, w, h int) {
-	if f.noise.zero() {
+	if f.noise.zero() || len(planes) < 3 {
 		return
 	}
 

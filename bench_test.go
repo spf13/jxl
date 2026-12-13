@@ -53,6 +53,10 @@ func BenchmarkLossless(b *testing.B)    { benchStream(b, "streams/rgb_lossless.j
 func BenchmarkTree(b *testing.B)        { benchStream(b, "streams/tree_rct.jxl") }
 func BenchmarkGray(b *testing.B)        { benchStream(b, "streams/gray_lossless.jxl") }
 
+func BenchmarkUnseenVarDCT(b *testing.B)      { benchStream(b, "streams/dct_mid_e9.jxl") }
+func BenchmarkUnseenSqueeze(b *testing.B)     { benchStream(b, "bench/sq_700x500.jxl") }
+func BenchmarkUnseenTreeSqueeze(b *testing.B) { benchStream(b, "streams/tree_squeeze.jxl") }
+
 func BenchmarkEncode(b *testing.B) {
 	for _, dims := range [][2]int{{256, 256}, {1920, 1080}} {
 		src := texturedImage(dims[0], dims[1])

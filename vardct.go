@@ -387,13 +387,26 @@ func (f *frame) decodeVarDCTLF(r *bitReader, g int, globalTree *maTree) {
 
 	for _, c := range [3]int{1, 0, 2} {
 		img.channels = append(img.channels,
-			newModChannel(rc.w>>v.hs[c], rc.h>>v.vs[c], 0, 0))
+			&modChannel{w: rc.w >> v.hs[c], h: rc.h >> v.vs[c]})
 	}
 
 	img.decodeStream(r, nil, globalTree, 1+g)
 
 	if r.err() != nil {
 		return
+	}
+
+	if len(img.channels) < 3 {
+		r.setErr(ErrInvalid)
+
+		return
+	}
+	for i, c := range [3]int{1, 0, 2} {
+		if img.channels[i].w < rc.w>>v.hs[c] || img.channels[i].h < rc.h>>v.vs[c] {
+			r.setErr(ErrInvalid)
+
+			return
+		}
 	}
 
 	invQuantLF := float32(globalScaleDenom) / (float32(v.quant.globalScale) * float32(v.quant.quantLF))
@@ -489,15 +502,25 @@ func (f *frame) decodeHFMetadata(r *bitReader, g int, globalTree *maTree) {
 
 	img.bitDepth = f.modular.bitDepth
 	img.channels = []*modChannel{
-		newModChannel(cw, ch, 3, 3),
-		newModChannel(cw, ch, 3, 3),
-		newModChannel(count, 2, 0, 0),
-		newModChannel(rc.w, rc.h, 0, 0),
+		{w: cw, h: ch, hshift: 3, vshift: 3},
+		{w: cw, h: ch, hshift: 3, vshift: 3},
+		{w: count, h: 2},
+		{w: rc.w, h: rc.h},
 	}
 
 	img.decodeStream(r, nil, globalTree, 1+2*f.hdr.numLFGroups()+g)
 
 	if r.err() != nil {
+		return
+	}
+
+	if len(img.channels) < 4 ||
+		img.channels[0].w < cw || img.channels[0].h < ch ||
+		img.channels[1].w < cw || img.channels[1].h < ch ||
+		img.channels[2].w < count || img.channels[2].h < 2 ||
+		img.channels[3].w < rc.w || img.channels[3].h < rc.h {
+		r.setErr(ErrInvalid)
+
 		return
 	}
 
@@ -561,6 +584,17 @@ func (f *frame) decodeHFMetadata(r *bitReader, g int, globalTree *maTree) {
 				return
 			}
 
+			for iy := range cy {
+				trow := (rc.y0+y+iy)*v.bw + rc.x0 + x
+				for ix := range cx {
+					if v.transform[trow+ix] != invalidTransform {
+						r.setErr(ErrInvalid)
+
+						return
+					}
+				}
+			}
+
 			num++
 
 			for iy := range cy {
@@ -590,8 +624,18 @@ func (f *frame) decodeHFGlobal(r *bitReader, globalTree *maTree) {
 	}
 
 	v.numHistograms = uint32(r.bits(ceilLog2(uint32(f.hdr.numGroups())))) + 1
+	if r.err() != nil {
+		return
+	}
 
-	numContexts := int(v.numHistograms) * v.bctx.numACContexts()
+	numAC := v.bctx.numACContexts()
+	if int64(v.numHistograms)*int64(numAC) > 1<<26 {
+		r.setErr(ErrInvalid)
+
+		return
+	}
+
+	numContexts := int(v.numHistograms) * numAC
 
 	v.passes = make([]varDCTPass, f.hdr.pass.numPasses)
 
@@ -749,6 +793,9 @@ func (f *frame) decodeVarDCTGroup(w *worker, g int, readers []*bitReader) error 
 
 			numBlocks := cx * cy
 			numCoeffs := numBlocks * blockSize
+			if offset+numCoeffs > len(coeffs[0]) {
+				return ErrInvalid
+			}
 			logBlocks := ceilLog2(uint32(numBlocks))
 
 			rawQuant := uint32(v.rawQuant[pos])
@@ -800,17 +847,44 @@ func (f *frame) decodeVarDCTGroup(w *worker, g int, readers []*bitReader) error 
 					order := ps.orders[shapeID*3+c]
 					cur := coeffs[c][offset : offset+numCoeffs]
 
-					for k := numBlocks; k < numCoeffs && nonzeros > 0; k++ {
-						ctx := histOffset + zeroDensityContext(nonzeros, k, logBlocks, prev)
-						coeff := p.sr.readSigned(&ps.hist, p.r, ctx) << p.shift
+					if !p.sr.useLZ77 && !ps.hist.usePrefix {
+						st := p.sr.ans.state
+						ctxMap := ps.hist.contextMap
+						ansHists := ps.hist.ans.histograms
+						uintCfgs := ps.hist.uintConfigs
+						shift := p.shift
+						br := p.r
 
-						prev = 0
-						if coeff != 0 {
-							prev = 1
+						for k := numBlocks; k < numCoeffs && nonzeros > 0; k++ {
+							ctx := histOffset + zeroDensityContext(nonzeros, k, logBlocks, prev)
+							cl := ctxMap[ctx]
+							var sym uint32
+							sym, st = decodeANSCluster(&ansHists[cl], &uintCfgs[cl], br, st)
+							coeff := unpackSigned(sym) << shift
+
+							prev = 0
+							if coeff != 0 {
+								prev = 1
+							}
+
+							nonzeros -= prev
+							cur[order[k]] += coeff
 						}
 
-						nonzeros -= prev
-						cur[order[k]] += coeff
+						p.sr.ans.state = st
+					} else {
+						for k := numBlocks; k < numCoeffs && nonzeros > 0; k++ {
+							ctx := histOffset + zeroDensityContext(nonzeros, k, logBlocks, prev)
+							coeff := p.sr.readSigned(&ps.hist, p.r, ctx) << p.shift
+
+							prev = 0
+							if coeff != 0 {
+								prev = 1
+							}
+
+							nonzeros -= prev
+							cur[order[k]] += coeff
+						}
 					}
 
 					if err := p.r.err(); err != nil {

@@ -137,7 +137,7 @@ func splinePosValid(x, y int32) bool {
 		y >= -splinePosLimit && y < splinePosLimit
 }
 
-func (s *splines) read(r *bitReader, numPixels uint32) {
+func (s *splines) read(r *bitReader, numPixels uint64) {
 	*s = splines{}
 
 	var h histograms
@@ -152,18 +152,20 @@ func (s *splines) read(r *bitReader, numPixels uint32) {
 
 	sr.init(&h, r, 0)
 
-	num := sr.readUnsigned(&h, r, splineNumSplinesContext) + 1
+	rawNum := sr.readUnsigned(&h, r, splineNumSplinesContext)
 
 	maxControl := uint32(maxNumControlPoints)
-	if numPixels/2 < maxControl {
-		maxControl = numPixels / 2
+	if numPixels/2 < uint64(maxControl) {
+		maxControl = uint32(numPixels / 2)
 	}
 
-	if num > maxControl {
+	if rawNum >= maxControl {
 		r.setErr(ErrInvalid)
 
 		return
 	}
+
+	num := rawNum + 1
 
 	var lastX, lastY int64
 
@@ -200,16 +202,20 @@ func (s *splines) read(r *bitReader, numPixels uint32) {
 
 		n := sr.readUnsigned(&h, r, splineNumControlPointsContext)
 
-		total += n
-		if total > maxControl {
+		if n > maxControl-total {
 			r.setErr(ErrInvalid)
 
 			return
 		}
+		total += n
 
 		for range n {
 			x := int64(sr.readSigned(&h, r, splineControlPointsContext))
 			y := int64(sr.readSigned(&h, r, splineControlPointsContext))
+
+			if r.err() != nil {
+				return
+			}
 
 			if max(absInt64(x), absInt64(y)) >= splineDeltaLimit {
 				r.setErr(ErrInvalid)
@@ -386,32 +392,50 @@ func catmullRom(points []point) []point {
 			var a [3]point
 
 			for k := range 3 {
+				if d[k] == 0 {
+					a[k] = p[k]
+					continue
+				}
 				a[k] = p[k].add(p[k+1].sub(p[k]).mul((tt - t[k]) / d[k]))
 			}
 
 			var b [2]point
 
 			for k := range 2 {
-				b[k] = a[k].add(a[k+1].sub(a[k]).mul((tt - t[k]) / (d[k] + d[k+1])))
+				denom := d[k] + d[k+1]
+				if denom == 0 {
+					b[k] = a[k]
+					continue
+				}
+				b[k] = a[k].add(a[k+1].sub(a[k]).mul((tt - t[k]) / denom))
 			}
 
-			out = append(out, b[0].add(b[1].sub(b[0]).mul((tt-t[1])/d[1])))
+			if d[1] == 0 {
+				out = append(out, b[0])
+			} else {
+				out = append(out, b[0].add(b[1].sub(b[0]).mul((tt-t[1])/d[1])))
+			}
 		}
 	}
 
 	return append(out, points[len(points)-1])
 }
 
-func equallySpacedPoints(points []point, distance float32) ([]point, []float32) {
+const (
+	maxSplinePoints   = 1 << 20
+	maxSplineRowLinks = 1 << 22
+)
+
+func equallySpacedPoints(points []point, distance float32) ([]point, []float32, bool) {
 	if len(points) == 0 {
-		return nil, nil
+		return nil, nil, true
 	}
 
 	outP := []point{points[0]}
 	outD := []float32{distance}
 
 	if len(points) == 1 {
-		return outP, outD
+		return outP, outD, true
 	}
 
 	acc := float32(0)
@@ -421,6 +445,10 @@ func equallySpacedPoints(points []point, distance float32) ([]point, []float32) 
 
 		seg := next.sub(cur)
 		length := seg.abs()
+		if !(length > 0) || math.IsInf(float64(length), 0) {
+			continue
+		}
+
 		step := seg.div(length)
 
 		if acc+length >= distance {
@@ -435,6 +463,10 @@ func equallySpacedPoints(points []point, distance float32) ([]point, []float32) 
 		acc += length
 
 		for acc >= distance {
+			if len(outP) >= maxSplinePoints {
+				return nil, nil, false
+			}
+
 			cur = cur.add(step.mul(distance))
 
 			outP = append(outP, cur)
@@ -444,7 +476,7 @@ func equallySpacedPoints(points []point, distance float32) ([]point, []float32) 
 		}
 	}
 
-	return append(outP, points[len(points)-1]), append(outD, acc)
+	return append(outP, points[len(points)-1]), append(outD, acc), true
 }
 
 func continuousIDCT(dct *[32]float32, cos *[32]float32) float32 {
@@ -458,11 +490,11 @@ func continuousIDCT(dct *[32]float32, cos *[32]float32) float32 {
 }
 
 func (s *splines) addSegment(center point, intensity float32, color [3]float32,
-	sigma float32, byY *[][2]int,
-) {
-	if math.IsInf(float64(sigma), 0) || sigma == 0 ||
-		math.IsInf(float64(1/sigma), 0) || math.IsInf(float64(intensity), 0) {
-		return
+	sigma float32, h int, byY *[][2]int,
+) bool {
+	if math.IsInf(float64(sigma), 0) || math.IsNaN(float64(sigma)) || sigma == 0 ||
+		math.IsInf(float64(1/sigma), 0) || math.IsInf(float64(intensity), 0) || math.IsNaN(float64(intensity)) {
+		return true
 	}
 
 	maxColor := absF(0.01 * intensity)
@@ -472,6 +504,25 @@ func (s *splines) addSegment(center point, intensity float32, color [3]float32,
 
 	maxDistance := float32(math.Sqrt(float64(
 		-2 * sigma * sigma * (float32(math.Log(0.1))*3 - float32(math.Log(float64(maxColor)))))))
+	if math.IsNaN(float64(maxDistance)) || math.IsInf(float64(maxDistance), 0) || maxDistance < 0 {
+		return true
+	}
+
+	yLo := math.Round(float64(center.y) - float64(maxDistance))
+	yHi := math.Round(float64(center.y)+float64(maxDistance)) + 1
+	if math.IsNaN(yLo) || math.IsNaN(yHi) || yHi <= 0 || yLo >= float64(h) {
+		return true
+	}
+
+	y0 := max(0, int(max(yLo, 0)))
+	y1 := min(h, int(min(yHi, float64(h))))
+	if y1 <= y0 {
+		return true
+	}
+
+	if len(*byY)+(y1-y0) > maxSplineRowLinks {
+		return false
+	}
 
 	s.segments = append(s.segments, splineSegment{
 		centerX:        center.x,
@@ -482,12 +533,12 @@ func (s *splines) addSegment(center point, intensity float32, color [3]float32,
 		maxDistance:    maxDistance,
 	})
 
-	y0 := int64(math.Round(float64(center.y - maxDistance)))
-	y1 := int64(math.Round(float64(center.y+maxDistance))) + 1
-
-	for y := max(y0, 0); y < y1; y++ {
-		*byY = append(*byY, [2]int{int(y), len(s.segments) - 1})
+	segID := len(s.segments) - 1
+	for y := y0; y < y1; y++ {
+		*byY = append(*byY, [2]int{y, segID})
 	}
+
+	return true
 }
 
 func (s *splines) initDrawCache(w, h int, cmap *colorCorrelation) bool {
@@ -514,7 +565,10 @@ func (s *splines) initDrawCache(w, h int, cmap *colorCorrelation) bool {
 			return false
 		}
 
-		pts, mults := equallySpacedPoints(catmullRom(sp.controlPoints), splineRenderDistance)
+		pts, mults, ok := equallySpacedPoints(catmullRom(sp.controlPoints), splineRenderDistance)
+		if !ok {
+			return false
+		}
 
 		length := float32(len(pts)-2)*splineRenderDistance + mults[len(mults)-1]
 		if length <= 0 {
@@ -538,7 +592,9 @@ func (s *splines) initDrawCache(w, h int, cmap *colorCorrelation) bool {
 				color[c] = continuousIDCT(&sp.colorDCT[c], &cos)
 			}
 
-			s.addSegment(p, mults[k], color, continuousIDCT(&sp.sigmaDCT, &cos), &byY)
+			if !s.addSegment(p, mults[k], color, continuousIDCT(&sp.sigmaDCT, &cos), h, &byY) {
+				return false
+			}
 		}
 	}
 
@@ -567,6 +623,10 @@ func sortSegmentsByY(v [][2]int) {
 }
 
 func (s *splines) draw(planes [][]float32, w, h int) {
+	if len(planes) < 3 || len(s.segmentYStart) < h+1 {
+		return
+	}
+
 	for y := range h {
 		for i := s.segmentYStart[y]; i < s.segmentYStart[y+1]; i++ {
 			s.drawSegment(planes, w, y, &s.segments[s.segmentIndices[i]])
@@ -575,8 +635,14 @@ func (s *splines) draw(planes [][]float32, w, h int) {
 }
 
 func (s *splines) drawSegment(planes [][]float32, w, y int, seg *splineSegment) {
-	x0 := max(0, int(math.Round(float64(seg.centerX-seg.maxDistance))))
-	x1 := min(w, int(math.Round(float64(seg.centerX+seg.maxDistance)))+1)
+	xLo := math.Round(float64(seg.centerX) - float64(seg.maxDistance))
+	xHi := math.Round(float64(seg.centerX)+float64(seg.maxDistance)) + 1
+	if math.IsNaN(xLo) || math.IsNaN(xHi) || xHi <= 0 || xLo >= float64(w) {
+		return
+	}
+
+	x0 := max(0, int(max(xLo, 0)))
+	x1 := min(w, int(min(xHi, float64(w))))
 
 	if x1 <= x0 {
 		return

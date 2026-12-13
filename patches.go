@@ -206,7 +206,7 @@ func (d *decoder) applyPatches(f *frame, planes [][]float32, w, h int) {
 		rp := p.refs[pos.refIdx]
 
 		src := d.preCT[rp.ref]
-		if src == nil {
+		if src == nil || len(src.planes) < len(planes) {
 			continue
 		}
 

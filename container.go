@@ -24,6 +24,7 @@ func readContainer(data []byte, partial bool) (*container, error) {
 
 	var (
 		chunks   []jxlpChunk
+		seenJxlp map[uint32]struct{}
 		seenFtyp bool
 		version  uint32
 		seenJxlc bool
@@ -108,11 +109,13 @@ func readContainer(data []byte, partial bool) (*container, error) {
 				return nil, ErrInvalid
 			}
 
-			for _, ch := range chunks {
-				if ch.index == index {
-					return nil, ErrInvalid
-				}
+			if seenJxlp == nil {
+				seenJxlp = make(map[uint32]struct{})
 			}
+			if _, dup := seenJxlp[index]; dup {
+				return nil, ErrInvalid
+			}
+			seenJxlp[index] = struct{}{}
 
 			if last {
 				lastJxlp = int(index)
