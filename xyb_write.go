@@ -123,3 +123,19 @@ func srgbToLinear(v float32) float32 {
 
 	return sign * float32(math.Pow((float64(v)+0.055)/1.055, 2.4))
 }
+
+// bt709ToLinear undoes the BT.709 transfer function of xybOutput.encode, whose
+// linear segment ends at 0.018*4.5.
+func bt709ToLinear(v float32) float32 {
+	sign := float32(1)
+
+	if v < 0 {
+		sign, v = -1, -v
+	}
+
+	if v <= 0.081 {
+		return sign * v / 4.5
+	}
+
+	return sign * float32(math.Pow((float64(v)+0.099)/1.099, 1/0.45))
+}

@@ -1,9 +1,12 @@
 // Package jxl decodes and encodes JPEG XL images.
 //
 // Decoding covers both Modular and VarDCT codestreams. Encoding writes a
-// single frame from sRGB input, lossy VarDCT by default and Modular when
+// single frame from sRGB input unless [EncodeOptions.Color] names another
+// color space, lossy VarDCT by default and Modular when
 // [EncodeOptions.Lossless] is set. An alpha channel is always kept losslessly.
 //
+// [Encode] writes a bare codestream, or an ISOBMFF container when
+// [EncodeOptions.EXIF] or [EncodeOptions.XMP] carry metadata.
 // [DecodeExif] parses the Exif metadata of a file, while [RawExif] and
 // [RawXMP] return the payloads whole. All three report [ErrNoExif] or
 // [ErrNoXMP] when the file carries no such box, and [ErrUnsupported] when it

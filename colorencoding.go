@@ -129,6 +129,28 @@ func defaultColorEncoding() colorEncoding {
 	}
 }
 
+// encoding maps a ColorSpace to the colorEncoding the encoder writes. It
+// reports false for values outside the exported color spaces.
+func (cs ColorSpace) encoding() (colorEncoding, bool) {
+	e := defaultColorEncoding()
+
+	switch cs {
+	case ColorSRGB:
+	case ColorDisplayP3:
+		e.prim = prP3
+		e.tf = customTF{tf: tfSRGB}
+	case ColorBT2020:
+		e.prim = prBT2100
+		e.tf = customTF{tf: tfBT709}
+	case ColorLinearSRGB:
+		e.tf = customTF{tf: tfLinear}
+	default:
+		return colorEncoding{}, false
+	}
+
+	return e, true
+}
+
 func (c *colorEncoding) read(r *bitReader) {
 	*c = defaultColorEncoding()
 

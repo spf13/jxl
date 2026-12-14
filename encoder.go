@@ -1,6 +1,8 @@
 package jxl
 
 import (
+	"bytes"
+	"fmt"
 	"image"
 	"image/color"
 	"io"
@@ -553,6 +555,7 @@ type encodeParams struct {
 	strength float32
 	effort   int
 	depth    uint32
+	color    ColorSpace
 	alpha    *alphaSource
 }
 
@@ -566,6 +569,13 @@ func encodeVarDCTImage(src rowSource, w, h int, p encodeParams) ([]byte, error) 
 	head.size = sizeHeader{xsize: uint32(w), ysize: uint32(h)}
 	head.meta = defaultImageMetadata()
 	head.transform = defaultCustomTransformData()
+
+	enc, ok := p.color.encoding()
+	if !ok {
+		return nil, ErrInvalid
+	}
+
+	head.meta.color = enc
 
 	if p.depth != 0 {
 		head.meta.depth = bitDepth{bitsPerSample: p.depth}
@@ -588,6 +598,15 @@ func encodeVarDCTImage(src rowSource, w, h int, p encodeParams) ([]byte, error) 
 	}
 
 	params := newXYBParams(&head.transform.opsin, head.meta.tone.intensityTarget)
+
+	// The decoder maps XYB onto the target primaries by mat; the encoder needs
+	// its exact inverse, so compose the same matrix xybToRGB builds.
+	mat, _, ok := xybOutputFor(&head.meta.color, params.mat, head.meta.tone.intensityTarget)
+	if !ok {
+		return nil, ErrInvalid
+	}
+
+	params.mat = mat
 
 	fwd, ok := newXYBForward(&params)
 	if !ok {
@@ -897,6 +916,13 @@ func encodeModularImage(src *sampleSource, w, h int, p encodeParams) ([]byte, er
 	head.meta.depth = bitDepth{bitsPerSample: src.bits}
 	head.transform = defaultCustomTransformData()
 
+	enc, ok := p.color.encoding()
+	if !ok {
+		return nil, ErrInvalid
+	}
+
+	head.meta.color = enc
+
 	if src.extra != 0 {
 		ec := defaultExtraChannelInfo()
 		ec.depth = head.meta.depth
@@ -943,20 +969,56 @@ func encodeModularImage(src *sampleSource, w, h int, p encodeParams) ([]byte, er
 	return out.bytes(), nil
 }
 
+// ColorSpace names a CICP color space the encoder tags its codestream with.
+// It selects both the colorEncoding written in the image metadata and, for
+// VarDCT, the transfer function the input samples are linearized with.
+type ColorSpace int
+
+const (
+	// ColorSRGB is D65 sRGB primaries with the sRGB transfer function, the
+	// default.
+	ColorSRGB ColorSpace = iota
+	// ColorDisplayP3 is D65 Display P3 primaries with the sRGB transfer
+	// function.
+	ColorDisplayP3
+	// ColorBT2020 is D65 BT.2020 primaries with the BT.709 transfer function.
+	ColorBT2020
+	// ColorLinearSRGB is D65 sRGB primaries with the linear transfer
+	// function.
+	ColorLinearSRGB
+)
+
 // EncodeOptions controls the encoder. The zero value is a reasonable default.
 type EncodeOptions struct {
 	// Quality runs from 1 to 100, where 100 is the least lossy. Zero means
 	// DefaultQuality.
 	Quality int
+	// Distance is the Butteraugli target distance of the lossy VarDCT encoder.
+	// When positive it overrides Quality, so 0.5 gives visually lossless
+	// output and 1.0 the default. It must not be negative, NaN or infinite.
+	// Lossless ignores it.
+	Distance float32
 	// Effort runs from 1 to MaxEffort, spending encode time on a wider block
 	// search for a smaller file at the same quality. Zero means DefaultEffort,
 	// higher values are clamped.
 	Effort int
-	// Lossless reproduces the source samples exactly, ignoring Quality.
+	// Lossless reproduces the source samples exactly, ignoring Quality and
+	// Distance.
 	Lossless bool
 	// Threads bounds the goroutines encoding one frame. Zero means GOMAXPROCS,
 	// one encodes serially.
 	Threads int
+	// Color is the CICP color space of the input, ColorSRGB by default.
+	// With ColorSRGB and ColorDisplayP3, 16-bit samples are sRGB transfer
+	// encoded, not linear: Encode linearizes them with srgbToLinear. Linear
+	// 16-bit samples belong to ColorLinearSRGB.
+	Color ColorSpace
+	// EXIF holds raw TIFF bytes, as RawExif returns them, to store in the
+	// file. A leading Exif\x00\x00 header is stripped. Setting it, like XMP,
+	// makes Encode write an ISOBMFF container instead of a bare codestream.
+	EXIF []byte
+	// XMP holds a raw XMP packet, as RawXMP returns it, to store in the file.
+	XMP []byte
 }
 
 const (
@@ -992,6 +1054,29 @@ func encodeOptions(opts []EncodeOptions) EncodeOptions {
 	return o
 }
 
+// validate rejects options the encoder cannot represent and normalizes the
+// EXIF payload to raw TIFF bytes.
+func (o *EncodeOptions) validate() error {
+	if math.IsNaN(float64(o.Distance)) || math.IsInf(float64(o.Distance), 0) || o.Distance < 0 {
+		return fmt.Errorf("%w: encode distance %v", ErrInvalid, o.Distance)
+	}
+
+	if _, ok := o.Color.encoding(); !ok {
+		return fmt.Errorf("%w: encode color space %d", ErrInvalid, o.Color)
+	}
+
+	if len(o.EXIF) != 0 {
+		tiff := bytes.TrimPrefix(o.EXIF, []byte("Exif\x00\x00"))
+		if !isTIFFHeader(tiff) {
+			return fmt.Errorf("%w: exif is not a TIFF payload", ErrInvalid)
+		}
+
+		o.EXIF = tiff
+	}
+
+	return nil
+}
+
 func qualityToDistance(q int) float32 {
 	f := float32(min(max(q, 1), 100))
 
@@ -1018,16 +1103,29 @@ func linearFrom16(v uint32) float32 {
 	return srgbToLinear(float32(v) / 65535)
 }
 
+// linearizerFor returns the transfer function that undoes the one the decoder
+// applies to a codestream tagged with c.
+func linearizerFor(c ColorSpace) func(uint32) float32 {
+	switch c {
+	case ColorBT2020:
+		return func(v uint32) float32 { return bt709ToLinear(float32(v) / 65535) }
+	case ColorLinearSRGB:
+		return func(v uint32) float32 { return float32(v) / 65535 }
+	default:
+		return linearFrom16
+	}
+}
+
 type rowSource func(y int, rgb *[3][]float32)
 
-func linearRows(at func(x, y int) (uint32, uint32, uint32)) rowSource {
+func linearRows(at func(x, y int) (uint32, uint32, uint32), conv func(uint32) float32) rowSource {
 	return func(y int, rgb *[3][]float32) {
 		for x := range rgb[0] {
 			r, g, b := at(x, y)
 
-			rgb[0][x] = linearFrom16(r)
-			rgb[1][x] = linearFrom16(g)
-			rgb[2][x] = linearFrom16(b)
+			rgb[0][x] = conv(r)
+			rgb[1][x] = conv(g)
+			rgb[2][x] = conv(b)
 		}
 	}
 }
@@ -1118,48 +1216,54 @@ func imageAlpha(m image.Image) *alphaSource {
 	return nil
 }
 
-func imageRows(m image.Image) rowSource {
+func imageRows(m image.Image) rowSource { return imageRowsFor(m, linearFrom16) }
+
+func imageRowsFor(m image.Image, conv func(uint32) float32) rowSource {
 	b := m.Bounds()
+
+	linear := func(at func(x, y int) (uint32, uint32, uint32)) rowSource {
+		return linearRows(at, conv)
+	}
 
 	switch src := m.(type) {
 	case *image.NRGBA:
-		return linearRows(func(x, y int) (uint32, uint32, uint32) {
+		return linear(func(x, y int) (uint32, uint32, uint32) {
 			c := src.NRGBAAt(b.Min.X+x, b.Min.Y+y)
 
 			return uint32(c.R) * 0x101, uint32(c.G) * 0x101, uint32(c.B) * 0x101
 		})
 	case *image.RGBA:
-		return linearRows(func(x, y int) (uint32, uint32, uint32) {
+		return linear(func(x, y int) (uint32, uint32, uint32) {
 			c := color.NRGBAModel.Convert(src.RGBAAt(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
 
 			return uint32(c.R) * 0x101, uint32(c.G) * 0x101, uint32(c.B) * 0x101
 		})
 	case *image.NRGBA64:
-		return linearRows(func(x, y int) (uint32, uint32, uint32) {
+		return linear(func(x, y int) (uint32, uint32, uint32) {
 			c := src.NRGBA64At(b.Min.X+x, b.Min.Y+y)
 
 			return uint32(c.R), uint32(c.G), uint32(c.B)
 		})
 	case *image.RGBA64:
-		return linearRows(func(x, y int) (uint32, uint32, uint32) {
+		return linear(func(x, y int) (uint32, uint32, uint32) {
 			c := color.NRGBA64Model.Convert(src.RGBA64At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA64)
 
 			return uint32(c.R), uint32(c.G), uint32(c.B)
 		})
 	case *image.Gray:
-		return linearRows(func(x, y int) (uint32, uint32, uint32) {
+		return linear(func(x, y int) (uint32, uint32, uint32) {
 			r, g, bl, _ := src.GrayAt(b.Min.X+x, b.Min.Y+y).RGBA()
 
 			return r, g, bl
 		})
 	case *image.YCbCr:
-		return linearRows(func(x, y int) (uint32, uint32, uint32) {
+		return linear(func(x, y int) (uint32, uint32, uint32) {
 			r, g, bl, _ := src.YCbCrAt(b.Min.X+x, b.Min.Y+y).RGBA()
 
 			return r, g, bl
 		})
 	default:
-		return linearRows(func(x, y int) (uint32, uint32, uint32) {
+		return linear(func(x, y int) (uint32, uint32, uint32) {
 			c := color.NRGBA64Model.Convert(m.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA64)
 
 			return uint32(c.R), uint32(c.G), uint32(c.B)
@@ -1167,11 +1271,18 @@ func imageRows(m image.Image) rowSource {
 	}
 }
 
-// Encode writes m as a JPEG XL codestream, lossy VarDCT by default and
-// Modular when EncodeOptions.Lossless is set. Samples are treated as sRGB. An
-// alpha channel is kept losslessly, and dropped when every pixel is opaque.
+// Encode writes m as a JPEG XL file, lossy VarDCT by default and Modular when
+// EncodeOptions.Lossless is set. Samples are in EncodeOptions.Color, sRGB by
+// default; with ColorSRGB and ColorDisplayP3 a 16-bit input holds sRGB transfer
+// encoded samples, never linear ones. An alpha channel is kept losslessly, and
+// dropped when every pixel is opaque. With EncodeOptions.EXIF or XMP set the
+// codestream is wrapped in an ISOBMFF container, otherwise it is written bare.
 func Encode(w io.Writer, m image.Image, opts ...EncodeOptions) error {
 	o := encodeOptions(opts)
+
+	if err := o.validate(); err != nil {
+		return err
+	}
 
 	b := m.Bounds()
 	width, height := b.Dx(), b.Dy()
@@ -1180,12 +1291,18 @@ func Encode(w io.Writer, m image.Image, opts ...EncodeOptions) error {
 		return ErrInvalid
 	}
 
+	distance := qualityToDistance(o.Quality)
+	if o.Distance > 0 {
+		distance = o.Distance
+	}
+
 	p := encodeParams{
-		distance: qualityToDistance(o.Quality),
+		distance: distance,
 		threads:  o.Threads,
 		strength: adaptiveQuantStrength,
 		effort:   o.Effort,
 		depth:    imageDepth(m),
+		color:    o.Color,
 		alpha:    imageAlpha(m),
 	}
 
@@ -1198,11 +1315,15 @@ func Encode(w io.Writer, m image.Image, opts ...EncodeOptions) error {
 		src := imageSamples(m)
 		data, err = encodeModularImage(&src, width, height, p)
 	} else {
-		data, err = encodeVarDCTImage(imageRows(m), width, height, p)
+		data, err = encodeVarDCTImage(imageRowsFor(m, linearizerFor(o.Color)), width, height, p)
 	}
 
 	if err != nil {
 		return err
+	}
+
+	if len(o.EXIF) > 0 || len(o.XMP) > 0 {
+		data = containerize(data, o.EXIF, o.XMP)
 	}
 
 	_, err = w.Write(data)

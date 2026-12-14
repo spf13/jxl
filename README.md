@@ -1,6 +1,6 @@
 ## jxl
-[![Status](https://github.com/gen2brain/jxl/actions/workflows/test.yml/badge.svg)](https://github.com/gen2brain/jxl/actions)
-[![Go Reference](https://pkg.go.dev/badge/github.com/gen2brain/jxl.svg)](https://pkg.go.dev/github.com/gen2brain/jxl)
+[![Status](https://github.com/spf13/jxl/actions/workflows/test.yml/badge.svg)](https://github.com/spf13/jxl/actions)
+[![Go Reference](https://pkg.go.dev/badge/github.com/spf13/jxl.svg)](https://pkg.go.dev/github.com/spf13/jxl)
 
 [JPEG XL](https://en.wikipedia.org/wiki/JPEG_XL) image decoder and encoder in pure Go.
 
@@ -24,7 +24,15 @@ img, err := jxl.Decode(r)
 err := jxl.Encode(w, img, jxl.EncodeOptions{Quality: 95})
 ```
 
-Lossy, within 1.02x to 1.15x of `cjxl` at matched ssimulacra2. Input is treated as sRGB and alpha is dropped.
+Lossy, within 1.02x to 1.15x of `cjxl` at matched ssimulacra2. An alpha channel is kept when the
+input is not fully opaque.
+
+`EncodeOptions.Distance` sets the Butteraugli target directly and overrides `Quality`: `0.5` is
+visually lossless archival, `1.0` the default. `EncodeOptions.Color` tags the codestream with a CICP
+color space (`ColorSRGB`, `ColorDisplayP3`, `ColorBT2020`, `ColorLinearSRGB`); 16-bit samples are
+sRGB transfer encoded for `ColorSRGB` and `ColorDisplayP3`, while linear samples belong to
+`ColorLinearSRGB`. `EncodeOptions.EXIF` and `XMP` store raw metadata, wrapping the codestream in an
+ISOBMFF container; without them the output is a bare codestream.
 
 ### Supported
 

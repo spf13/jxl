@@ -8,6 +8,7 @@ import (
 	"image/color"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -987,4 +988,217 @@ func rawNRGBA64(img image.Image, x, y int) color.NRGBA64 {
 	}
 
 	return color.NRGBA64Model.Convert(img.At(x, y)).(color.NRGBA64)
+}
+
+func encodeJXL(t *testing.T, img image.Image, opts EncodeOptions) []byte {
+	t.Helper()
+
+	var buf bytes.Buffer
+
+	if err := Encode(&buf, img, opts); err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+
+	return buf.Bytes()
+}
+
+func testXMP() []byte {
+	return []byte(`<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/></x:xmpmeta>`)
+}
+
+// TestEncodeContainerMetadata covers wrapping a codestream in an ISOBMFF
+// container carrying Exif and XMP, read back through every metadata entry
+// point.
+func TestEncodeContainerMetadata(t *testing.T) {
+	src := testImage(32, 24)
+	exif := sampleTIFF()
+	xmp := testXMP()
+
+	for _, lossless := range []bool{false, true} {
+		data := encodeJXL(t, src, EncodeOptions{Distance: 0.5, Lossless: lossless, EXIF: exif, XMP: xmp})
+
+		if !bytes.HasPrefix(data, []byte(sigContainer)) {
+			t.Fatalf("lossless %v: output starts %q, want the container signature", lossless, data[:min(len(data), len(sigContainer))])
+		}
+
+		c, err := readContainer(data[len(sigContainer):], false)
+		if err != nil {
+			t.Fatalf("lossless %v: container: %v", lossless, err)
+		}
+
+		if !bytes.HasPrefix(c.codestream, []byte(sigCodestream)) {
+			t.Fatalf("lossless %v: jxlc payload starts %x", lossless, c.codestream[:min(2, len(c.codestream))])
+		}
+
+		if !bytes.Equal(c.exif, append(be32(0), exif...)) {
+			t.Fatalf("lossless %v: Exif box is %d bytes, want the offset and %d TIFF bytes", lossless, len(c.exif), len(exif))
+		}
+
+		if !bytes.Equal(c.xmp, xmp) {
+			t.Fatalf("lossless %v: xml box is %q, want %q", lossless, c.xmp, xmp)
+		}
+
+		decoded, info, err := DecodeColor(bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("lossless %v: decode: %v", lossless, err)
+		}
+
+		if info.Primaries != uint16(prSRGB) || info.Transfer != uint16(tfSRGB) {
+			t.Fatalf("lossless %v: primaries %d transfer %d", lossless, info.Primaries, info.Transfer)
+		}
+
+		if lossless {
+			sameImage(t, "container", src, decoded)
+		} else if decoded.Bounds() != image.Rect(0, 0, 32, 24) {
+			t.Fatalf("lossy: decoded %v", decoded.Bounds())
+		}
+
+		cfg, err := DecodeConfig(bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("lossless %v: config: %v", lossless, err)
+		}
+
+		if cfg.Width != 32 || cfg.Height != 24 {
+			t.Fatalf("lossless %v: config is %dx%d", lossless, cfg.Width, cfg.Height)
+		}
+
+		raw, err := RawExif(bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("lossless %v: raw exif: %v", lossless, err)
+		}
+
+		if !bytes.Equal(raw, exif) {
+			t.Fatalf("lossless %v: raw exif is %d bytes, want %d", lossless, len(raw), len(exif))
+		}
+
+		e, err := DecodeExif(bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("lossless %v: decode exif: %v", lossless, err)
+		}
+
+		if e.Orientation != 6 || e.Make != "Canon" {
+			t.Fatalf("lossless %v: exif is orientation %d make %q", lossless, e.Orientation, e.Make)
+		}
+
+		packet, err := RawXMP(bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("lossless %v: raw xmp: %v", lossless, err)
+		}
+
+		if !bytes.Equal(packet, xmp) {
+			t.Fatalf("lossless %v: raw xmp is %q", lossless, packet)
+		}
+
+		t.Logf("lossless %v: %d bytes, %d bytes of exif, %d of xmp", lossless, len(data), len(exif), len(xmp))
+	}
+}
+
+// TestEncodeContainerPartial covers a container with only one of the two
+// metadata boxes, and the bare codestream written without either.
+func TestEncodeContainerPartial(t *testing.T) {
+	src := testImage(16, 16)
+	exif := sampleTIFF()
+
+	xmpOnly := encodeJXL(t, src, EncodeOptions{XMP: testXMP()})
+
+	if !bytes.HasPrefix(xmpOnly, []byte(sigContainer)) {
+		t.Fatal("xmp alone did not make a container")
+	}
+
+	if _, err := RawExif(bytes.NewReader(xmpOnly)); !errors.Is(err, ErrNoExif) {
+		t.Fatalf("xmp alone: raw exif gave %v, want ErrNoExif", err)
+	}
+
+	if packet, err := RawXMP(bytes.NewReader(xmpOnly)); err != nil || !bytes.Equal(packet, testXMP()) {
+		t.Fatalf("xmp alone: raw xmp gave %q, %v", packet, err)
+	}
+
+	exifOnly := encodeJXL(t, src, EncodeOptions{EXIF: exif})
+
+	if _, err := RawXMP(bytes.NewReader(exifOnly)); !errors.Is(err, ErrNoXMP) {
+		t.Fatalf("exif alone: raw xmp gave %v, want ErrNoXMP", err)
+	}
+
+	if raw, err := RawExif(bytes.NewReader(exifOnly)); err != nil || !bytes.Equal(raw, exif) {
+		t.Fatalf("exif alone: raw exif gave %d bytes, %v", len(raw), err)
+	}
+
+	bare := encodeJXL(t, src, EncodeOptions{})
+
+	if !bytes.HasPrefix(bare, []byte(sigCodestream)) {
+		t.Fatalf("bare output starts %q, want the codestream signature", bare[:min(2, len(bare))])
+	}
+
+	if _, err := RawExif(bytes.NewReader(bare)); !errors.Is(err, ErrNoExif) {
+		t.Fatalf("bare: raw exif gave %v, want ErrNoExif", err)
+	}
+
+	if _, err := RawXMP(bytes.NewReader(bare)); !errors.Is(err, ErrNoXMP) {
+		t.Fatalf("bare: raw xmp gave %v, want ErrNoXMP", err)
+	}
+}
+
+// TestEncodeExifPayload covers the accepted and rejected EXIF payloads.
+func TestEncodeExifPayload(t *testing.T) {
+	src := testImage(16, 16)
+	exif := sampleTIFF()
+
+	prefixed := encodeJXL(t, src, EncodeOptions{EXIF: append([]byte("Exif\x00\x00"), exif...)})
+
+	if raw, err := RawExif(bytes.NewReader(prefixed)); err != nil || !bytes.Equal(raw, exif) {
+		t.Fatalf("prefixed exif read back %d bytes, %v", len(raw), err)
+	}
+
+	for _, bad := range [][]byte{
+		[]byte("not a tiff"),
+		[]byte("Exif\x00\x00not a tiff"),
+		[]byte("MM\x00"),
+		exif[:3],
+	} {
+		var buf bytes.Buffer
+
+		err := Encode(&buf, src, EncodeOptions{EXIF: bad})
+		if !errors.Is(err, ErrInvalid) {
+			t.Fatalf("exif %q gave %v, want ErrInvalid", bad, err)
+		}
+
+		if buf.Len() != 0 {
+			t.Fatalf("exif %q wrote %d bytes before failing", bad, buf.Len())
+		}
+	}
+}
+
+// TestEncodeExiftool checks an external reader agrees with the boxes.
+func TestEncodeExiftool(t *testing.T) {
+	exiftool, err := exec.LookPath("exiftool")
+	if err != nil {
+		t.Skip("exiftool is not on the path")
+	}
+
+	xmp := testXMP()
+	path := filepath.Join(t.TempDir(), "tags.jxl")
+
+	if err := os.WriteFile(path, encodeJXL(t, testImage(32, 24), EncodeOptions{EXIF: sampleTIFF(), XMP: xmp}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := exec.Command(exiftool, "-s", "-Make", path).Output()
+	if err != nil {
+		t.Fatalf("exiftool: %v", err)
+	}
+
+	if !bytes.Contains(out, []byte("Canon")) {
+		t.Fatalf("exiftool reads %q, want the Exif Make", out)
+	}
+
+	packet, err := exec.Command(exiftool, "-b", "-XMP", path).Output()
+	if err != nil {
+		t.Fatalf("exiftool -b -XMP: %v", err)
+	}
+
+	if !bytes.Equal(packet, xmp) {
+		t.Fatalf("exiftool reads xmp %q, want %q", packet, xmp)
+	}
+
+	t.Logf("exiftool reads the Exif Make and a %d-byte XMP packet", len(packet))
 }

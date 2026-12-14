@@ -3,6 +3,7 @@ package jxl
 import (
 	"bytes"
 	"cmp"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -1463,4 +1464,370 @@ func matchedSize(curve []ratePoint, score float64) (float64, bool) {
 	}
 
 	return 0, false
+}
+
+func smoothNRGBA64(w, h int) *image.NRGBA64 {
+	m := image.NewNRGBA64(image.Rect(0, 0, w, h))
+
+	for y := range h {
+		for x := range w {
+			fx := float64(x) / float64(max(w-1, 1))
+			fy := float64(y) / float64(max(h-1, 1))
+
+			m.SetNRGBA64(x, y, color.NRGBA64{
+				R: uint16(65535 * (0.15 + 0.7*fx)),
+				G: uint16(65535 * (0.15 + 0.7*fy)),
+				B: uint16(65535 * (0.2 + 0.5*fx*fy)),
+				A: 65535,
+			})
+		}
+	}
+
+	return m
+}
+
+// TestEncodeDistance covers the Butteraugli target distance overriding
+// Quality, and the values it rejects.
+func TestEncodeDistance(t *testing.T) {
+	src := texturedImage(96, 64)
+
+	var sizes []int
+
+	for _, d := range []float32{0.2, 0.5, 1, 2} {
+		var buf bytes.Buffer
+
+		if err := Encode(&buf, src, EncodeOptions{Distance: d}); err != nil {
+			t.Fatalf("distance %g: %v", d, err)
+		}
+
+		sizes = append(sizes, buf.Len())
+
+		t.Logf("distance %g: %d bytes", d, buf.Len())
+	}
+
+	for i := 1; i < len(sizes); i++ {
+		if sizes[i] >= sizes[i-1] {
+			t.Fatalf("sizes %v do not fall as the distance rises", sizes)
+		}
+	}
+
+	var withQuality, withoutQuality, byDefault bytes.Buffer
+
+	if err := Encode(&withQuality, src, EncodeOptions{Distance: 0.5, Quality: 10}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Encode(&withoutQuality, src, EncodeOptions{Distance: 0.5}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Encode(&byDefault, src, EncodeOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(withQuality.Bytes(), withoutQuality.Bytes()) {
+		t.Fatal("Quality changed the output of a positive Distance")
+	}
+
+	if bytes.Equal(withQuality.Bytes(), byDefault.Bytes()) {
+		t.Fatal("Distance 0.5 encoded the same as the default distance of 1.0")
+	}
+
+	var lossyDistance, lossless bytes.Buffer
+
+	if err := Encode(&lossyDistance, src, EncodeOptions{Lossless: true, Distance: 0.5}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Encode(&lossless, src, EncodeOptions{Lossless: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(lossyDistance.Bytes(), lossless.Bytes()) {
+		t.Fatal("Distance changed a lossless encode")
+	}
+
+	for _, d := range []float32{-1, -0.5, float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1))} {
+		var buf bytes.Buffer
+
+		err := Encode(&buf, src, EncodeOptions{Distance: d})
+		if !errors.Is(err, ErrInvalid) {
+			t.Fatalf("distance %g gave %v, want ErrInvalid", d, err)
+		}
+
+		if buf.Len() != 0 {
+			t.Fatalf("distance %g wrote %d bytes before failing", d, buf.Len())
+		}
+	}
+}
+
+// TestEncodeColorSpace round-trips each tagged color space, expecting the exact
+// CICP pair in the header and the source samples in that space back.
+func TestEncodeColorSpace(t *testing.T) {
+	const w, h = 96, 64
+
+	src := smoothNRGBA64(w, h)
+
+	for _, tc := range []struct {
+		name      string
+		color     ColorSpace
+		primaries uint16
+		transfer  uint16
+	}{
+		{"srgb", ColorSRGB, uint16(prSRGB), uint16(tfSRGB)},
+		{"display-p3", ColorDisplayP3, uint16(prP3), uint16(tfSRGB)},
+		{"bt2020", ColorBT2020, uint16(prBT2100), uint16(tfBT709)},
+		{"linear-srgb", ColorLinearSRGB, uint16(prSRGB), uint16(tfLinear)},
+	} {
+		for _, mode := range []struct {
+			name string
+			opts EncodeOptions
+			// worst is the largest channel error in 16-bit units.
+			worst int
+		}{
+			{"lossy", EncodeOptions{Color: tc.color, Distance: 0.5}, 2000},
+			{"lossless", EncodeOptions{Color: tc.color, Lossless: true}, 0},
+		} {
+			var buf bytes.Buffer
+
+			if err := Encode(&buf, src, mode.opts); err != nil {
+				t.Fatalf("%s %s: %v", tc.name, mode.name, err)
+			}
+
+			img, info, err := DecodeColor(bytes.NewReader(buf.Bytes()))
+			if err != nil {
+				t.Fatalf("%s %s: decode: %v", tc.name, mode.name, err)
+			}
+
+			if info.Primaries != tc.primaries || info.Transfer != tc.transfer {
+				t.Fatalf("%s %s: primaries %d transfer %d, want %d %d",
+					tc.name, mode.name, info.Primaries, info.Transfer, tc.primaries, tc.transfer)
+			}
+
+			if _, ok := img.(*image.NRGBA64); !ok {
+				t.Fatalf("%s %s: decoded %T, want *image.NRGBA64", tc.name, mode.name, img)
+			}
+
+			var worst int
+
+			for y := range h {
+				for x := range w {
+					r1, g1, b1, _ := src.At(x, y).RGBA()
+					r2, g2, b2, _ := img.At(x, y).RGBA()
+
+					for _, d := range [3]int{int(r1) - int(r2), int(g1) - int(g2), int(b1) - int(b2)} {
+						worst = max(worst, int(math.Abs(float64(d))))
+					}
+				}
+			}
+
+			if worst > mode.worst {
+				t.Fatalf("%s %s: worst channel error %d, want at most %d", tc.name, mode.name, worst, mode.worst)
+			}
+
+			t.Logf("%s %s: %d bytes, primaries %d transfer %d, worst error %d",
+				tc.name, mode.name, buf.Len(), info.Primaries, info.Transfer, worst)
+		}
+	}
+
+	for _, cs := range []ColorSpace{-1, ColorLinearSRGB + 1} {
+		var buf bytes.Buffer
+
+		if err := Encode(&buf, src, EncodeOptions{Color: cs}); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("color space %d gave %v, want ErrInvalid", cs, err)
+		}
+
+		if buf.Len() != 0 {
+			t.Fatalf("color space %d wrote %d bytes before failing", cs, buf.Len())
+		}
+	}
+}
+
+// TestEncodeDarkSky16Bit covers a smooth 16-bit gradient whose levels never
+// repeat an 8-bit sample, so quantization to 8 bits would show.
+func TestEncodeDarkSky16Bit(t *testing.T) {
+	const w, h = 64, 32
+
+	src := image.NewNRGBA64(image.Rect(0, 0, w, h))
+
+	for y := range h {
+		for x := range w {
+			v := uint16(6000 * x / (w - 1))
+
+			src.SetNRGBA64(x, y, color.NRGBA64{
+				R: v,
+				G: uint16(500 + 3000*y/(h-1)),
+				B: uint16(500 + 3000*x/(w-1)),
+				A: 65535,
+			})
+		}
+	}
+
+	var lossless bytes.Buffer
+
+	if err := Encode(&lossless, src, EncodeOptions{Lossless: true, Distance: 0.5}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := Decode(bytes.NewReader(lossless.Bytes()))
+	if err != nil {
+		t.Fatalf("lossless decode: %v", err)
+	}
+
+	if _, ok := got.(*image.NRGBA64); !ok {
+		t.Fatalf("lossless decoded %T, want *image.NRGBA64", got)
+	}
+
+	for y := range h {
+		for x := range w {
+			r1, g1, b1, _ := src.At(x, y).RGBA()
+			r2, g2, b2, _ := got.At(x, y).RGBA()
+
+			if r1 != r2 || g1 != g2 || b1 != b2 {
+				t.Fatalf("lossless pixel %d,%d is %d %d %d, want %d %d %d", x, y, r2, g2, b2, r1, g1, b1)
+			}
+		}
+	}
+
+	t.Logf("lossless: %d bytes, bit exact", lossless.Len())
+
+	var lossy bytes.Buffer
+
+	if err := Encode(&lossy, src, EncodeOptions{Distance: 0.5}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err = Decode(bytes.NewReader(lossy.Bytes()))
+	if err != nil {
+		t.Fatalf("lossy decode: %v", err)
+	}
+
+	deep, ok := got.(*image.NRGBA64)
+	if !ok {
+		t.Fatalf("lossy decoded %T, want *image.NRGBA64", got)
+	}
+
+	levels := make(map[uint16]struct{}, w*h)
+	replicated := 0
+	var worst int
+
+	for y := range h {
+		for x := range w {
+			v := deep.NRGBA64At(x, y).R
+			levels[v] = struct{}{}
+
+			if v%0x101 == 0 {
+				replicated++
+			}
+
+			want := uint16(6000 * x / (w - 1))
+			worst = max(worst, int(math.Abs(float64(int(v)-int(want)))))
+		}
+	}
+
+	if len(levels) < 32 {
+		t.Fatalf("lossy gradient keeps %d distinct levels, want more than 32", len(levels))
+	}
+
+	if replicated == w*h {
+		t.Fatal("every lossy sample is an 8-bit value repeated, so the 16-bit input was truncated")
+	}
+
+	if worst > 300 {
+		t.Fatalf("lossy gradient is %d off over a 6000 range", worst)
+	}
+
+	t.Logf("lossy: %d bytes, %d distinct levels, %d of %d samples off the 8-bit grid, worst error %d",
+		lossy.Len(), len(levels), w*h-replicated, w*h, worst)
+}
+
+// TestEncodeDarkSkyBanding covers a smooth 16-bit sRGB dark-sky gradient whose
+// whole span sits below 22/255. At Quality 100 no adjacent step may reach 128
+// of 65535, so the decoder cannot show the 8-bit staircasing a truncated input
+// would produce.
+func TestEncodeDarkSkyBanding(t *testing.T) {
+	const (
+		w, h = 256, 32
+		top  = 5654 // 22/255 in 16-bit units
+	)
+
+	src := image.NewNRGBA64(image.Rect(0, 0, w, h))
+
+	for y := range h {
+		for x := range w {
+			v := uint16(top * x / (w - 1))
+
+			src.SetNRGBA64(x, y, color.NRGBA64{R: v, G: v, B: v, A: 65535})
+		}
+	}
+
+	var lossless bytes.Buffer
+
+	if err := Encode(&lossless, src, EncodeOptions{Lossless: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := Decode(bytes.NewReader(lossless.Bytes()))
+	if err != nil {
+		t.Fatalf("lossless decode: %v", err)
+	}
+
+	for y := range h {
+		for x := range w {
+			r1, g1, b1, _ := src.At(x, y).RGBA()
+			r2, g2, b2, _ := got.At(x, y).RGBA()
+
+			if r1 != r2 || g1 != g2 || b1 != b2 {
+				t.Fatalf("lossless pixel %d,%d is %d %d %d, want %d %d %d", x, y, r2, g2, b2, r1, g1, b1)
+			}
+		}
+	}
+
+	t.Logf("lossless: %d bytes, bit exact", lossless.Len())
+
+	var lossy bytes.Buffer
+
+	if err := Encode(&lossy, src, EncodeOptions{Quality: 100, Effort: 7}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err = Decode(bytes.NewReader(lossy.Bytes()))
+	if err != nil {
+		t.Fatalf("lossy decode: %v", err)
+	}
+
+	deep, ok := got.(*image.NRGBA64)
+	if !ok {
+		t.Fatalf("quality 100 decoded %T, want *image.NRGBA64", got)
+	}
+
+	worstStep := 0
+
+	for y := range h {
+		for x := range w {
+			v := int(deep.NRGBA64At(x, y).R)
+
+			if x+1 < w {
+				worstStep = max(worstStep, absDelta(v-int(deep.NRGBA64At(x+1, y).R)))
+			}
+
+			if y+1 < h {
+				worstStep = max(worstStep, absDelta(v-int(deep.NRGBA64At(x, y+1).R)))
+			}
+		}
+	}
+
+	if worstStep >= 128 {
+		t.Fatalf("quality 100 gradient steps %d of 65535 between neighbours, want under 128", worstStep)
+	}
+
+	t.Logf("quality 100: %d bytes, worst neighbour step %d of 65535", lossy.Len(), worstStep)
+}
+
+func absDelta(v int) int {
+	if v < 0 {
+		return -v
+	}
+
+	return v
 }
