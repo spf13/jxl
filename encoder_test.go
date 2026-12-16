@@ -352,6 +352,106 @@ func TestLinearFrom16MatchesDirect(t *testing.T) {
 	}
 }
 
+// TestEncodeTransformSelection pins the properties the block transform search
+// has to hold: the ladder finds smaller codestreams than the 8x8-only
+// fallback, the result reproduces byte for byte, and the reconstruction stays
+// close to the source at the default distance.
+func TestEncodeTransformSelection(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7, 9))
+	src := texturedImage(320, 240)
+
+	for y := range 240 {
+		for x := range 320 {
+			c := src.NRGBAAt(x, y)
+			c.R = uint8(min(255, int(c.R)+rng.IntN(24)))
+			c.G = uint8(min(255, int(c.G)+rng.IntN(24)))
+			c.B = uint8(min(255, int(c.B)+rng.IntN(24)))
+			src.SetNRGBA(x, y, c)
+		}
+	}
+
+	opts := EncodeOptions{Effort: MaxEffort, Threads: 1, Distance: 1.0}
+
+	var full, again, flat bytes.Buffer
+
+	if err := Encode(&full, src, opts); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Encode(&again, src, opts); err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(full.Bytes(), again.Bytes()) {
+		t.Fatal("the transform search is not reproducible")
+	}
+
+	flatOpts := opts
+	flatOpts.Effort = 1
+
+	if err := Encode(&flat, src, flatOpts); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Logf("ladder %d bytes, fallback %d bytes", full.Len(), flat.Len())
+
+	if full.Len() >= flat.Len() {
+		t.Fatalf("effort %d gave %d bytes, no smaller than %d without the ladder",
+			MaxEffort, full.Len(), flat.Len())
+	}
+
+	// The exact size pins every transform the search chose on this image, so a
+	// change in the rate or error it accepts shows up here. Update it when the
+	// encoder's bitstream changes on purpose.
+	if want := 23019; full.Len() != want {
+		t.Fatalf("encoded %d bytes, want %d", full.Len(), want)
+	}
+
+	got, err := Decode(bytes.NewReader(full.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got.Bounds() != src.Bounds() {
+		t.Fatalf("decoded %v, source is %v", got.Bounds(), src.Bounds())
+	}
+
+	flatGot, err := Decode(bytes.NewReader(flat.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The search only takes a transform whose block error is no worse than the
+	// 8x8 baseline's, so the full ladder never reconstructs further from the
+	// source than the fallback does.
+	if fullErr, flatErr := squaredError(src, got), squaredError(src, flatGot); fullErr > flatErr {
+		t.Fatalf("ladder error %.1f exceeds fallback error %.1f", fullErr, flatErr)
+	}
+}
+
+func squaredError(a, b image.Image) float64 {
+	var total float64
+
+	r := a.Bounds()
+
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for x := r.Min.X; x < r.Max.X; x++ {
+			r1, g1, b1, _ := a.At(x, y).RGBA()
+			r2, g2, b2, _ := b.At(x, y).RGBA()
+
+			for _, d := range [3]float64{
+				float64(r1>>8) - float64(r2>>8),
+				float64(g1>>8) - float64(g2>>8),
+				float64(b1>>8) - float64(b2>>8),
+			} {
+				total += d * d
+			}
+		}
+	}
+
+	return total
+}
+
 func TestEncodeThreadsAreDeterministic(t *testing.T) {
 	for _, dims := range [][3]int{{300, 260, 0}, {512, 512, 0}, {600, 129, 0}, {300, 260, 1}} {
 		var src image.Image = texturedImage(dims[0], dims[1])

@@ -138,15 +138,16 @@ func (f *frame) blockToScratch(s *dctScratch, t hfTransform, bx, by int, lf *[3]
 	return true
 }
 
-func (f *frame) blockCost(s *dctScratch, t hfTransform, bx, by int, lf *[3][]float32) (float64, float64) {
+// blockRateCost estimates the bits spent on the block rect's AC coefficients
+// when it is coded with transform t, and leaves the quantised coefficients in
+// s for blockSSECost. It reports +Inf when the transform cannot cover the rect.
+func (f *frame) blockRateCost(s *dctScratch, t hfTransform, bx, by int, lf *[3][]float32) float64 {
 	v := f.vardct
 	cx, cy := t.blocks()
 	numCoeffs := cx * cy * blockSize
-	bw, bh := cx*blockDim, cy*blockDim
-	stride := v.bw * blockDim
 
 	if !f.blockToScratch(s, t, bx, by, lf) {
-		return math.Inf(1), 0
+		return math.Inf(1)
 	}
 
 	v.quantizeBlock(s, t, v.quant.invGlobalScale(), uint32(v.rawQuant[by*v.bw+bx]),
@@ -167,6 +168,18 @@ func (f *frame) blockCost(s *dctScratch, t hfTransform, bx, by int, lf *[3][]flo
 		}
 	}
 
+	return rate
+}
+
+// blockSSECost measures the pixel error of the quantised block the matching
+// blockRateCost call left in s.
+func (f *frame) blockSSECost(s *dctScratch, t hfTransform, bx, by int, lf *[3][]float32) float64 {
+	v := f.vardct
+	cx, cy := t.blocks()
+	numCoeffs := cx * cy * blockSize
+	bw, bh := cx*blockDim, cy*blockDim
+	stride := v.bw * blockDim
+
 	v.dequantBlock(s, t, v.quant.invGlobalScale(), uint32(v.rawQuant[by*v.bw+bx]),
 		v.cmap.yToX(0), v.cmap.yToB(0), numCoeffs, 0)
 
@@ -185,7 +198,18 @@ func (f *frame) blockCost(s *dctScratch, t hfTransform, bx, by int, lf *[3][]flo
 		}
 	}
 
-	return rate, sse
+	return sse
+}
+
+// blockCost returns the estimated rate and pixel error of coding the block rect
+// with transform t.
+func (f *frame) blockCost(s *dctScratch, t hfTransform, bx, by int, lf *[3][]float32) (float64, float64) {
+	rate := f.blockRateCost(s, t, bx, by, lf)
+	if math.IsInf(rate, 1) {
+		return rate, 0
+	}
+
+	return rate, f.blockSSECost(s, t, bx, by, lf)
 }
 
 const (
@@ -317,9 +341,16 @@ func (f *frame) chooseTransforms(scratch []dctScratch, candidates []hfTransform)
 						}
 					}
 
-					rate, sse := f.blockCost(s, t, x, y, &lf)
+					rate := f.blockRateCost(s, t, x, y, &lf)
 
-					if rate < baseRate*transformRateMargin && sse <= baseSSE && baseRate-rate > saving {
+					// The rate tests are the cheap half of the acceptance
+					// test, so a candidate that fails them never pays for the
+					// pixel-domain error it cannot use.
+					if !(rate < baseRate*transformRateMargin) || !(baseRate-rate > saving) {
+						continue
+					}
+
+					if f.blockSSECost(s, t, x, y, &lf) <= baseSSE {
 						best, saving = t, baseRate-rate
 					}
 				}
