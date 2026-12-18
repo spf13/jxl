@@ -379,6 +379,18 @@ func transformToPixels(t hfTransform, lf, buf, scratch []float32) {
 
 		copy(coeffs[:], buf[:blockSize])
 		afvToPixels(int(t-hfAFV0), coeffs[:], buf, scratch)
+	case hfDCT:
+		// One 8x8 block, the shape most photographs use: the first LF
+		// sample is the block's DC term and the rest is idct8x8, which
+		// scaledDCT2D and idct2d reach through several calls.
+		buf[0] = lf[0]
+
+		if idct8x8(buf) {
+			return
+		}
+
+		scaledDCT2D(1, 1, lf, buf, blockDim, scratch)
+		idct2d(blockDim, blockDim, buf, scratch)
 	default:
 		scaledDCT2D(cy, cx, lf, buf, blockDim*max(cx, cy), scratch)
 		idct2d(cy*blockDim, cx*blockDim, buf, scratch)

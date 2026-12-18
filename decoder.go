@@ -30,6 +30,14 @@ type decoder struct {
 	frames     int
 	preview    bool
 	workers    []worker
+
+	// xybToNRGBA is set by decodeFirst when the first frame's pixels go
+	// straight to 8-bit NRGBA. decodeFrames then sets xybDirect for a frame
+	// that reaches the output unconverted, and renderFrame reports through
+	// xybPlanes that it left the planes in XYB.
+	xybToNRGBA bool
+	xybDirect  bool
+	xybPlanes  bool
 }
 
 func newDecoder(r io.Reader, o Options) (*decoder, error) {
@@ -240,7 +248,17 @@ func decodeFirst(r io.Reader, o Options) (image.Image, ColorInfo, error) {
 
 	var img image.Image
 
+	d.xybToNRGBA = d.canXYBNRGBA()
+
 	err = d.decodeFrames(func(planes [][]float32, _ float64) (bool, error) {
+		if d.xybPlanes {
+			var err error
+
+			img, err = d.xybNRGBA8(planes)
+
+			return false, err
+		}
+
 		img = d.toImage(planes)
 
 		return false, nil
@@ -388,15 +406,6 @@ func (d *decoder) decodeFrames(emit func(planes [][]float32, delay float64) (boo
 			d.nonvisible++
 		}
 
-		planes, err := d.renderFrame(f, channels)
-		if err != nil {
-			return err
-		}
-
-		if f.hdr.ftype == ftLF {
-			continue
-		}
-
 		fw, fh := f.hdr.sizeUpsampled()
 
 		colorSpec := specOf(f.hdr.blending)
@@ -406,10 +415,26 @@ func (d *decoder) decodeFrames(emit func(planes [][]float32, delay float64) (boo
 			ecSpecs[i] = specOf(e)
 		}
 
+		direct := fw == w && fh == h && f.hdr.x0 == 0 && f.hdr.y0 == 0 &&
+			allReplace(colorSpec, ecSpecs)
+
+		// Only a frame that replaces the whole canvas reaches the output as
+		// it is; every other frame is blended with, or kept as, a canvas
+		// reference in the canvas colour space, so it must be converted.
+		d.xybDirect = d.xybToNRGBA && direct && !f.hdr.canBeReferenced
+
+		planes, err := d.renderFrame(f, channels)
+		if err != nil {
+			return err
+		}
+
+		if f.hdr.ftype == ftLF {
+			continue
+		}
+
 		var result *canvas
 
-		if fw == w && fh == h && f.hdr.x0 == 0 && f.hdr.y0 == 0 &&
-			allReplace(colorSpec, ecSpecs) {
+		if direct {
 			result = &canvas{w: w, h: h, channels: channels, planes: planes}
 		} else {
 			ref := d.refs[f.hdr.blending.source]
@@ -537,6 +562,8 @@ func (d *decoder) colorPlanes(f *frame) int {
 
 func (d *decoder) renderFrame(f *frame, channels int) ([][]float32, error) {
 	m := &d.hdr.meta
+
+	d.xybPlanes = false
 	cw, ch := f.hdr.size()
 	w, h := f.hdr.sizeUpsampled()
 
@@ -638,7 +665,9 @@ func (d *decoder) renderFrame(f *frame, channels int) ([][]float32, error) {
 		if len(planes) < 3 {
 			return nil, ErrInvalid
 		}
-		if err := d.xybToRGB(planes, w, h); err != nil {
+		if d.xybDirect {
+			d.xybPlanes = true
+		} else if err := d.xybToRGB(planes, w, h); err != nil {
 			return nil, err
 		}
 	}

@@ -801,16 +801,23 @@ func (f *frame) decodeVarDCTGroup(w *worker, g int, readers []*bitReader) error 
 			rawQuant := uint32(v.rawQuant[pos])
 			quantLF := int(v.quantLF[pos])
 
+			var chans [3]int
+
+			nch := 0
+
+			for _, c := range [3]int{1, 0, 2} {
+				if sbx[c]<<v.hs[c] == bx && sby[c]<<v.vs[c] == by {
+					chans[nch] = c
+					nch++
+				}
+			}
+
 			for i := range passes {
 				p := &passes[i]
 				ps := &v.passes[i]
 				ctxOffset := p.histIdx * v.bctx.numACContexts()
 
-				for _, c := range [3]int{1, 0, 2} {
-					if sbx[c]<<v.hs[c] != bx || sby[c]<<v.vs[c] != by {
-						continue
-					}
-
+				for _, c := range chans[:nch] {
 					nz := s.nonzeros[i][c]
 					stride := rc.w >> v.hs[c]
 					predicted := predictNonzeros(nz, stride, sbx[c], sby[c])
@@ -863,11 +870,13 @@ func (f *frame) decodeVarDCTGroup(w *worker, g int, readers []*bitReader) error 
 							coeff := unpackSigned(sym) << shift
 
 							prev = 0
-							if coeff != 0 {
-								prev = 1
+
+							if coeff == 0 {
+								continue
 							}
 
-							nonzeros -= prev
+							prev = 1
+							nonzeros--
 							cur[order[k]] += coeff
 						}
 
@@ -902,11 +911,7 @@ func (f *frame) decodeVarDCTGroup(w *worker, g int, readers []*bitReader) error 
 
 			v.dequantBlock(s, t, invGlobalScale, rawQuant, xcc, bcc, numCoeffs, offset)
 
-			for _, c := range [3]int{1, 0, 2} {
-				if sbx[c]<<v.hs[c] != bx || sby[c]<<v.vs[c] != by {
-					continue
-				}
-
+			for _, c := range chans[:nch] {
 				lfStride := v.bw >> v.hs[c]
 				lfx := (rc.x0 + bx) >> v.hs[c]
 				lfy := (rc.y0 + by) >> v.vs[c]

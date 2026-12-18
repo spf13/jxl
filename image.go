@@ -55,6 +55,86 @@ func (d *decoder) rowLayout(y, w, h, ow int) (int, int) {
 	return y0*ow + x0, (y1*ow + x1) - (y0*ow + x0)
 }
 
+// canXYBNRGBA reports whether the first frame's pixels can go straight from
+// XYB to opaque 8-bit NRGBA: identity orientation, no alpha or spot channel,
+// no deep samples, and an sRGB output the const-table kernel handles.
+func (d *decoder) canXYBNRGBA() bool {
+	m := &d.hdr.meta
+
+	if !m.xybEncoded || m.color.space == csGray || m.deepOutput() ||
+		m.alphaIndex() >= 0 || m.orient != orIdentity || xybSRGBAsm == nil {
+		return false
+	}
+
+	for i := range m.extraChannels {
+		if m.extraChannels[i].ecType == ecSpotColor {
+			return false
+		}
+	}
+
+	p := newXYBParams(&d.hdr.transform.opsin, m.tone.intensityTarget)
+	_, out, ok := xybOutputFor(&m.color, p.mat, m.tone.intensityTarget)
+
+	return ok && !out.tf.haveGamma && out.tf.tf == tfSRGB
+}
+
+// xybNRGBA8 converts XYB planes to an opaque 8-bit NRGBA image one row at a
+// time, quantizing each row while it is still in cache instead of after a
+// whole-plane write and read. Every sample comes out as xybToRGB followed by
+// toImage would give it.
+func (d *decoder) xybNRGBA8(planes [][]float32) (image.Image, error) {
+	m := &d.hdr.meta
+	w, h := int(d.hdr.size.xsize), int(d.hdr.size.ysize)
+	ow, oh, _ := d.outputSize()
+
+	p := newXYBParams(&d.hdr.transform.opsin, m.tone.intensityTarget)
+	mat, _, ok := xybOutputFor(&m.color, p.mat, m.tone.intensityTarget)
+	if !ok {
+		return nil, ErrInvalid
+	}
+
+	p.mat = mat
+	k := p.srgbConsts()
+
+	var k512 *[29][16]float32
+
+	if xybSRGB512Asm != nil {
+		k512 = p.srgbConsts512()
+	}
+
+	img := image.NewNRGBA(image.Rect(0, 0, ow, oh))
+
+	overRows(d.threads, h, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			lo, hi := y*w, (y+1)*w
+			x, g, b := planes[0][lo:hi], planes[1][lo:hi], planes[2][lo:hi]
+			n := w &^ 7
+			lo8 := 0
+
+			if k512 != nil {
+				if m := w &^ 15; m > 0 {
+					xybSRGB512Asm(&x[0], &g[0], &b[0], m, k512)
+
+					lo8 = m
+				}
+			}
+
+			if n > lo8 {
+				xybSRGBAsm(&x[lo8], &g[lo8], &b[lo8], n-lo8, k)
+			}
+
+			for i := n; i < w; i++ {
+				r, gg, bb := p.apply(x[i], g[i], b[i])
+				x[i], g[i], b[i] = linearToSRGB(r), linearToSRGB(gg), linearToSRGB(bb)
+			}
+
+			nrgba8Row(img.Pix[lo*4:][:4*w], x, g, b)
+		}
+	})
+
+	return img, nil
+}
+
 func (d *decoder) toImage(planes [][]float32) image.Image {
 	m := &d.hdr.meta
 	gray := m.color.space == csGray

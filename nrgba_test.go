@@ -1,8 +1,12 @@
 package jxl
 
 import (
+	"bytes"
+	"image"
 	"math"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -48,5 +52,73 @@ func TestNRGBA8Row(t *testing.T) {
 				t.Fatalf("w=%d x=%d (%v %v %v): got %v want %v", w, x, r[x], g[x], b[x], got[x*4:x*4+4], want)
 			}
 		}
+	}
+}
+
+// TestXYBNRGBAMatchesFloatPath holds the direct XYB-to-NRGBA output against the
+// general path: DecodeFloat returns the samples xybToRGB produced, so to8 of
+// each sample must be the byte the image carries, over every row tail and for
+// both thread settings.
+func TestXYBNRGBAMatchesFloatPath(t *testing.T) {
+	for _, name := range []string{"dct_small.jxl", "dct_epf3.jxl", "sq_400x300.jxl"} {
+		t.Run(name, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("testdata", "streams", name))
+			if err != nil {
+				t.Skip(err)
+			}
+
+			d, err := newBytesDecoder(data, Options{Level: 10, Threads: 1})
+			if err != nil {
+				t.Skip(err)
+			}
+
+			if !d.canXYBNRGBA() {
+				t.Skip("stream does not take the direct path")
+			}
+
+			img, _, err := DecodeColor(bytes.NewReader(data), Options{Level: 10, Threads: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			fl, err := DecodeFloat(bytes.NewReader(data), Options{Level: 10, Threads: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			m, ok := img.(*image.NRGBA)
+			if !ok || fl.Channels != 3 || len(fl.Frames) != 1 {
+				t.Fatalf("decoded %T with %d channels, %d frames", img, fl.Channels, len(fl.Frames))
+			}
+
+			w, h, pix := fl.Width, fl.Height, fl.Frames[0]
+
+			for y := range h {
+				for x := range w {
+					q := m.Pix[y*m.Stride+x*4:][:4]
+					s := pix[(y*w+x)*3:][:3]
+
+					for i := range 3 {
+						if q[i] != to8(s[i]) {
+							t.Fatalf("pixel %d,%d channel %d: got %d, want %d from %v",
+								x, y, i, q[i], to8(s[i]), s[i])
+						}
+					}
+
+					if q[3] != 255 {
+						t.Fatalf("pixel %d,%d alpha %d, want 255", x, y, q[3])
+					}
+				}
+			}
+
+			threaded, _, err := DecodeColor(bytes.NewReader(data), Options{Level: 10})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if !bytes.Equal(threaded.(*image.NRGBA).Pix, m.Pix) {
+				t.Fatal("threaded decode differs from serial")
+			}
+		})
 	}
 }
