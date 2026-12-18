@@ -151,15 +151,35 @@ func (h *weightedHeader) read(r *bitReader) {
 	h.w3 = uint32(r.bits(4))
 }
 
+// errWeight12 and errWeight13 tabulate errorWeight for the two default
+// predictor weights (13 and 12) over every error below 256. Small
+// prediction errors dominate real images, so the four neighbor sums index
+// these tables directly instead of running the log-and-reciprocal
+// arithmetic per sample.
+var errWeight12, errWeight13 = func() (t12, t13 [256]uint32) {
+	for e := range t12 {
+		t12[e] = errorWeight(uint32(e), 12)
+		t13[e] = errorWeight(uint32(e), 13)
+	}
+
+	return t12, t13
+}()
+
 type wpState struct {
 	prediction [wpNumPredictors]int64
 	pred       int64
 	xsize      int
 	predErrors [][wpNumPredictors]uint32
 	errors     []int32
-	w          [4]uint32
-	p1c, p2c   int64
-	p3c        [5]int64
+	// Row-local windows over predErrors and errors, refreshed once per row by
+	// beginRow so the per-pixel predictor and error update index them
+	// directly instead of reslicing.
+	curPE, prevPE   [][wpNumPredictors]uint32
+	curErr, prevErr []int32
+	w               [4]uint32
+	p1c, p2c        int64
+	p3c             [5]int64
+	defaultW        bool
 }
 
 func (s *wpState) reset(h *weightedHeader, xsize int) {
@@ -178,9 +198,31 @@ func (s *wpState) reset(h *weightedHeader, xsize int) {
 
 	s.xsize = xsize
 	s.w = [4]uint32{h.w0, h.w1, h.w2, h.w3}
+	s.defaultW = s.w == [4]uint32{13, 12, 12, 12}
 	s.p1c = int64(h.p1c)
 	s.p2c = int64(h.p2c)
 	s.p3c = [5]int64{int64(h.p3ca), int64(h.p3cb), int64(h.p3cc), int64(h.p3cd), int64(h.p3ce)}
+}
+
+// defaultCoefs reports whether the predictor runs with the default
+// coefficients and weights, the shape decodeChannelNear specializes for.
+func (s *wpState) defaultCoefs() bool {
+	return s.defaultW && s.p3c == [5]int64{7, 7, 7, 0, 0}
+}
+
+// beginRow points the row-local windows at the error rows for row y. The two
+// error rows alternate by y parity: the current row for an even y is the
+// second window and for an odd y the first.
+func (s *wpState) beginRow(y int) {
+	curRow, prevRow := s.xsize+1, 0
+	if y&1 != 0 {
+		curRow, prevRow = 0, s.xsize+1
+	}
+
+	s.curPE = s.predErrors[curRow : curRow+s.xsize+1]
+	s.prevPE = s.predErrors[prevRow : prevRow+s.xsize+1]
+	s.curErr = s.errors[curRow : curRow+s.xsize+1]
+	s.prevErr = s.errors[prevRow : prevRow+s.xsize+1]
 }
 
 func errorWeight(err, w uint32) uint32 {
@@ -194,32 +236,40 @@ func errorWeight(err, w uint32) uint32 {
 	return 4 + ((w * divLookup[(err>>shift)&63]) >> shift)
 }
 
-func (s *wpState) predictAndProperty(x, y int, d *predData) (int64, int32) {
-	xsize := s.xsize
-	curRow, prevRow := xsize+1, 0
-	if y&1 != 0 {
-		curRow, prevRow = 0, xsize+1
-	}
-
+func (s *wpState) predictAndProperty(x int, d *predData) (int64, int32) {
 	posNE := x
-	if x+1 < xsize {
+	if x+1 < s.xsize {
 		posNE = x + 1
 	}
 
 	posNW := max(x-1, 0)
 
-	prevPE := s.predErrors[prevRow : prevRow+xsize+1]
+	prevPE := s.prevPE
 	errN := &prevPE[x]
 	errNE := &prevPE[posNE]
 	errNW := &prevPE[posNW]
 
-	wt0 := errorWeight(errN[0]+errNE[0]+errNW[0], s.w[0])
-	wt1 := errorWeight(errN[1]+errNE[1]+errNW[1], s.w[1])
-	wt2 := errorWeight(errN[2]+errNE[2]+errNW[2], s.w[2])
-	wt3 := errorWeight(errN[3]+errNE[3]+errNW[3], s.w[3])
+	e0 := errN[0] + errNE[0] + errNW[0]
+	e1 := errN[1] + errNE[1] + errNW[1]
+	e2 := errN[2] + errNE[2] + errNW[2]
+	e3 := errN[3] + errNE[3] + errNW[3]
 
-	curErr := s.errors[curRow : curRow+xsize+1]
-	prevErr := s.errors[prevRow : prevRow+xsize+1]
+	var wt0, wt1, wt2, wt3 uint32
+
+	if s.defaultW && (e0|e1|e2|e3) < 256 {
+		wt0 = errWeight13[uint8(e0)]
+		wt1 = errWeight12[uint8(e1)]
+		wt2 = errWeight12[uint8(e2)]
+		wt3 = errWeight12[uint8(e3)]
+	} else {
+		wt0 = errorWeight(e0, s.w[0])
+		wt1 = errorWeight(e1, s.w[1])
+		wt2 = errorWeight(e2, s.w[2])
+		wt3 = errorWeight(e3, s.w[3])
+	}
+
+	curErr := s.curErr
+	prevErr := s.prevErr
 
 	teW := int64(curErr[x])
 	teN := int64(prevErr[1+x])
@@ -277,24 +327,18 @@ func (s *wpState) predictAndProperty(x, y int, d *predData) (int64, int32) {
 	return (pred + predictionRound) >> predExtraBits, int32(p)
 }
 
-func (s *wpState) updateErrors(correct int32, x, y int) {
-	xsize := s.xsize
-	curRow, prevRow := xsize+1, 0
-	if y&1 != 0 {
-		curRow, prevRow = 0, xsize+1
-	}
-
+func (s *wpState) updateErrors(correct int32, x int) {
 	val := int64(correct) << predExtraBits
-	s.errors[curRow+x+1] = int32(s.pred - val)
+	s.curErr[x+1] = int32(s.pred - val)
 
 	e0 := uint32((absInt64(s.prediction[0]-val) + predictionRound) >> predExtraBits)
 	e1 := uint32((absInt64(s.prediction[1]-val) + predictionRound) >> predExtraBits)
 	e2 := uint32((absInt64(s.prediction[2]-val) + predictionRound) >> predExtraBits)
 	e3 := uint32((absInt64(s.prediction[3]-val) + predictionRound) >> predExtraBits)
 
-	s.predErrors[curRow+x] = [4]uint32{e0, e1, e2, e3}
+	s.curPE[x] = [4]uint32{e0, e1, e2, e3}
 
-	prev := &s.predErrors[prevRow+x+1]
+	prev := &s.prevPE[x+1]
 	prev[0] += e0
 	prev[1] += e1
 	prev[2] += e2

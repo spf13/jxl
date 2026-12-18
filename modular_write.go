@@ -449,6 +449,8 @@ func (m *modImage) walkChannel(tree *maTree, wph *weightedHeader, chan_, streamI
 		m.precomputeReferences(chan_, y, refs, numRefs)
 		base[9] = 0
 
+		wp.beginRow(y)
+
 		row := c.row(y)
 
 		rowTop, rowTopTop := row, row
@@ -495,7 +497,7 @@ func (m *modImage) walkChannel(tree *maTree, wph *weightedHeader, chan_, streamI
 			if tree.usesWP {
 				var wpProp int32
 
-				wpPred, wpProp = wp.predictAndProperty(x, y, &d)
+				wpPred, wpProp = wp.predictAndProperty(x, &d)
 				base[wpProperty] = wpProp
 			}
 
@@ -522,7 +524,7 @@ func (m *modImage) walkChannel(tree *maTree, wph *weightedHeader, chan_, streamI
 			}
 
 			if tree.usesWP {
-				wp.updateErrors(row[x], x, y)
+				wp.updateErrors(row[x], x)
 			}
 		}
 	}

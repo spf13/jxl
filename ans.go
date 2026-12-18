@@ -7,6 +7,23 @@ const (
 	ansChecksum  = 0x130000
 )
 
+// ansBucket packs one alias-table entry into a single uint64 so a lookup is
+// one load plus arithmetic instead of five separate loads:
+//
+//	bits  0..7  alias cutoff (alias arms past this position)
+//	bits  8..15 alias symbol
+//	bits 16..31 primary frequency (also the distance)
+//	bits 32..47 alias offset delta (added to the position)
+//	bits 48..63 alias frequency XOR applied to the primary frequency
+const (
+	abSymbol  = 8
+	abDist    = 16
+	abOffset  = 32
+	abDistXor = 48
+	abMask8   = 0xff
+	abMask16  = 0xffff
+)
+
 type ansBucket struct {
 	dist         uint16
 	aliasOffset  uint16
@@ -15,8 +32,14 @@ type ansBucket struct {
 	aliasCutoff  uint8
 }
 
+func (b ansBucket) pack() uint64 {
+	return uint64(b.aliasCutoff) | uint64(b.aliasSymbol)<<abSymbol |
+		uint64(b.dist)<<abDist | uint64(b.aliasOffset)<<abOffset |
+		uint64(b.aliasDistXor)<<abDistXor
+}
+
 type ansHistogram struct {
-	buckets      []ansBucket
+	buckets      []uint64
 	logBucket    int
 	bucketMask   uint32
 	singleSymbol int32
@@ -228,7 +251,7 @@ type ansScratch struct {
 	work      []ansWorking
 	underfull []int
 	overfull  []int
-	buckets   []ansBucket
+	buckets   []uint64
 }
 
 func (s *ansScratch) init(num, tableSize int) {
@@ -236,17 +259,17 @@ func (s *ansScratch) init(num, tableSize int) {
 	s.work = make([]ansWorking, tableSize)
 	s.underfull = make([]int, 0, tableSize)
 	s.overfull = make([]int, 0, tableSize)
-	s.buckets = make([]ansBucket, num*tableSize)
+	s.buckets = make([]uint64, num*tableSize)
 }
 
-func (s *ansScratch) take(n int) []ansBucket {
+func (s *ansScratch) take(n int) []uint64 {
 	out := s.buckets[:n:n]
 	s.buckets = s.buckets[n:]
 
 	return out
 }
 
-func buildAliasMap(alphabetSize, logBucket int, dist []uint16, s *ansScratch) []ansBucket {
+func buildAliasMap(alphabetSize, logBucket int, dist []uint16, s *ansScratch) []uint64 {
 	bucketSize := uint16(1) << logBucket
 	w := s.work[:len(dist)]
 
@@ -293,7 +316,7 @@ func buildAliasMap(alphabetSize, logBucket int, dist []uint16, s *ansScratch) []
 
 	for i, b := range w {
 		if b.aliasCutoff == bucketSize {
-			out[i] = ansBucket{dist: b.dist, aliasSymbol: uint8(i)}
+			out[i] = ansBucket{dist: b.dist, aliasSymbol: uint8(i)}.pack()
 
 			continue
 		}
@@ -304,7 +327,7 @@ func buildAliasMap(alphabetSize, logBucket int, dist []uint16, s *ansScratch) []
 			aliasOffset:  b.aliasOffset - b.aliasCutoff,
 			aliasCutoff:  uint8(b.aliasCutoff),
 			aliasDistXor: b.dist ^ w[b.aliasSymbol].dist,
-		}
+		}.pack()
 	}
 
 	return out
@@ -362,7 +385,7 @@ func (h *ansHistogram) build(dist []uint16, alphabetSize, logAlphaSize int, s *a
 				aliasSymbol:  uint8(h.singleSymbol),
 				aliasOffset:  bucketSize * uint16(i),
 				aliasDistXor: d ^ sumProbs,
-			}
+			}.pack()
 		}
 
 		return
@@ -375,16 +398,16 @@ func (h *ansHistogram) lookup(idx uint32) (symbol, dist, offset uint32) {
 	i := idx >> h.logBucket
 	pos := idx & h.bucketMask
 
-	b := h.buckets[i]
-	alias := uint32(0)
+	v := h.buckets[i]
+	dist = uint32(v>>abDist) & abMask16
+	symbol = i
+	offset = pos
 
-	if pos >= uint32(b.aliasCutoff) {
-		alias = 1
+	if pos >= uint32(v&abMask8) {
+		dist ^= uint32(v>>abDistXor) & abMask16
+		symbol = uint32(v>>abSymbol) & abMask8
+		offset += uint32(v>>abOffset) & abMask16
 	}
-
-	dist = uint32(b.dist) ^ uint32(b.aliasDistXor)*alias
-	symbol = uint32(b.aliasSymbol)*alias | i*(1-alias)
-	offset = uint32(b.aliasOffset)*alias + pos
 
 	return symbol, dist, offset
 }
@@ -432,16 +455,16 @@ func decodeANSCluster(ah *ansHistogram, hu *hybridUint, r *bitReader, st uint32)
 	i := idx >> ah.logBucket
 	pos := idx & ah.bucketMask
 
-	b := ah.buckets[i]
+	v := ah.buckets[i]
+	dist := uint32(v>>abDist) & abMask16
+	sym := i
+	offset := pos
 
-	var alias uint32
-	if pos >= uint32(b.aliasCutoff) {
-		alias = 1
+	if pos >= uint32(v&abMask8) {
+		dist ^= uint32(v>>abDistXor) & abMask16
+		sym = uint32(v>>abSymbol) & abMask8
+		offset += uint32(v>>abOffset) & abMask16
 	}
-
-	dist := uint32(b.dist) ^ uint32(b.aliasDistXor)*alias
-	sym := uint32(b.aliasSymbol)*alias | i*(1-alias)
-	offset := uint32(b.aliasOffset)*alias + pos
 
 	st = (st>>logSumProbs)*dist + offset
 	if st < 1<<16 {

@@ -402,7 +402,7 @@ type groupScratch struct {
 }
 
 func (g *groupScratch) reset() {
-	g.sub = modImage{arena: g}
+	g.sub = modImage{arena: g, near: g.sub.near}
 	g.sub.channels = g.sub.channels[:0]
 	g.crops = g.crops[:0]
 	g.dest = g.dest[:0]

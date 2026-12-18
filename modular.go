@@ -28,6 +28,9 @@ type modImage struct {
 	bitDepth uint32
 	threads  int
 	arena    *groupScratch
+	// near holds the compiled channel tree of the channel being decoded.
+	// Each worker owns its modImage, so the buffer carries across streams.
+	near []nearQuad
 }
 
 func (m *modImage) newChannel(w, h, hshift, vshift int) *modChannel {
@@ -850,11 +853,14 @@ func (m *modImage) decodeChannel(r *bitReader, sr *symbolReader, tree *maTree,
 	}
 
 	props := scratch.grow(&scratch.props, max(256, numNonRefProperties+numRefs))
+	props[0] = int32(chan_)
+	props[1] = int32(streamID)
+
 	wp := &scratch.wp
 
 	if modularFastPath {
-		if root, used, wpLeaf, ok := channelSubtree(tree, chan_, streamID); ok {
-			needWP := tree.usesWP && (wpLeaf || used&(1<<wpProperty) != 0)
+		if root, used, leaf, ok := channelSubtree(tree, chan_, streamID); ok {
+			needWP := tree.usesWP && (leaf.wpLeaf || used&(1<<wpProperty) != 0)
 			if needWP {
 				wp.reset(wph, c.w)
 			}
@@ -863,6 +869,15 @@ func (m *modImage) decodeChannel(r *bitReader, sr *symbolReader, tree *maTree,
 				decodeChannelFast(r, sr, tree, c, root, needWP, wp, props)
 
 				return
+			}
+
+			if used&^nearPropertyMask == 0 && leaf.gradient &&
+				(!needWP || wp.defaultCoefs()) && !sr.useLZ77 && !tree.histograms.usePrefix {
+				if quads, ok := m.compileNear(tree, chan_, streamID, &m.near); ok {
+					m.decodeChannelNear(r, sr, c, quads, needWP, wp, props)
+
+					return
+				}
 			}
 
 			needRefs := used >= 1<<numNonRefProperties
@@ -889,6 +904,10 @@ func (m *modImage) decodeChannel(r *bitReader, sr *symbolReader, tree *maTree,
 	for y := range c.h {
 		m.precomputeReferences(chan_, y, refs, numRefs)
 		base[9] = 0
+
+		if tree.usesWP {
+			wp.beginRow(y)
+		}
 
 		row := c.row(y)
 
@@ -936,7 +955,7 @@ func (m *modImage) decodeChannel(r *bitReader, sr *symbolReader, tree *maTree,
 			if tree.usesWP {
 				var wpProp int32
 
-				wpPred, wpProp = wp.predictAndProperty(x, y, &d)
+				wpPred, wpProp = wp.predictAndProperty(x, &d)
 				base[wpProperty] = wpProp
 			}
 
@@ -950,7 +969,7 @@ func (m *modImage) decodeChannel(r *bitReader, sr *symbolReader, tree *maTree,
 			val := int32(guess + int64(leaf.child)*int64(dec))
 
 			if tree.usesWP {
-				wp.updateErrors(val, x, y)
+				wp.updateErrors(val, x)
 			}
 
 			row[x] = val
@@ -966,15 +985,27 @@ func (m *modImage) decodeChannel(r *bitReader, sr *symbolReader, tree *maTree,
 // fast path against the generic loop.
 var modularFastPath = true
 
-// maxFastSubtree caps the nodes decodeChannelFast inspects per channel.
-const maxFastSubtree = 256
+// maxFastSubtree bounds the nodes channelSubtree inspects per channel, and
+// maxFastDepth the branch depth it follows, so a hostile tree falls back to
+// the general decoder before the inspection costs more than it saves.
+const (
+	maxFastSubtree = 1 << 12
+	maxFastDepth   = 1 << 9
+)
+
+// subtreeLeaf summarizes the leaves of one channel's subtree.
+type subtreeLeaf struct {
+	wpLeaf   bool // some leaf predicts with the weighted predictor
+	gradient bool // every leaf predicts with gradient or the weighted predictor
+}
 
 // channelSubtree returns the root of the part of tree that applies to a
 // channel: properties 0 (channel) and 1 (stream) are fixed for the whole
-// channel, so the nodes that split on them resolve up front. It also
-// reports which properties the subtree reads and whether any leaf uses the
-// weighted predictor; ok is false when the subtree is too large to inspect.
-func channelSubtree(tree *maTree, chan_, streamID int) (root uint32, used uint64, wpLeaf, ok bool) {
+// channel, so every node that splits on them has one reachable side, which
+// the inspection follows instead of recording the property. It also reports
+// which properties the remaining splits read and what the leaves look like;
+// ok is false when the subtree is too large to inspect.
+func channelSubtree(tree *maTree, chan_, streamID int) (root uint32, used uint64, leaf subtreeLeaf, ok bool) {
 	nodes := tree.nodes
 	fixed := [2]int32{int32(chan_), int32(streamID)}
 
@@ -987,35 +1018,66 @@ func channelSubtree(tree *maTree, chan_, streamID int) (root uint32, used uint64
 		}
 	}
 
-	var stack [maxFastSubtree]uint32
+	type frame struct {
+		node  uint32
+		depth int
+	}
 
-	stack[0] = root
-	top, seen := 1, 0
+	var (
+		stack [256]frame
+		top   int
+		seen  int
+	)
+
+	stack[0] = frame{node: root}
+	top, leaf = 1, subtreeLeaf{gradient: true}
 
 	for top > 0 {
 		top--
-		n := &nodes[stack[top]]
 
-		if seen++; seen > maxFastSubtree {
-			return 0, 0, false, false
+		f := stack[top]
+		n := &nodes[f.node]
+
+		if seen++; seen > maxFastSubtree || f.depth > maxFastDepth {
+			return 0, 0, subtreeLeaf{}, false
 		}
 
-		if n.property < 0 {
-			wpLeaf = wpLeaf || n.predictor() == predWeighted
+		property := n.property
+		if property == 0 || property == 1 {
+			child := n.child
+			if fixed[property] <= n.val {
+				child++
+			}
+
+			if top+1 > len(stack) {
+				return 0, 0, subtreeLeaf{}, false
+			}
+
+			stack[top] = frame{node: child, depth: f.depth + 1}
+			top++
 
 			continue
 		}
 
-		if n.property >= 64 || top+2 > len(stack) {
-			return 0, 0, false, false
+		if property < 0 {
+			p := n.predictor()
+			leaf.wpLeaf = leaf.wpLeaf || p == predWeighted
+			leaf.gradient = leaf.gradient && (p == predWeighted || p == predGradient)
+
+			continue
 		}
 
-		used |= 1 << n.property
-		stack[top], stack[top+1] = n.child, n.child+1
+		if property >= 64 || top+2 > len(stack) {
+			return 0, 0, subtreeLeaf{}, false
+		}
+
+		used |= 1 << property
+		stack[top] = frame{node: n.child, depth: f.depth + 1}
+		stack[top+1] = frame{node: n.child + 1, depth: f.depth + 1}
 		top += 2
 	}
 
-	return root, used, wpLeaf, true
+	return root, used, leaf, true
 }
 
 // decodeChannelFast decodes a channel whose subtree reads no property
@@ -1115,6 +1177,10 @@ func decodeChannelFast(r *bitReader, sr *symbolReader, tree *maTree, c *modChann
 	for y := range c.h {
 		row := c.row(y)
 
+		if needWP {
+			wp.beginRow(y)
+		}
+
 		rowTop, rowTopTop := row, row
 		if y > 0 {
 			rowTop = c.row(y - 1)
@@ -1145,7 +1211,7 @@ func decodeChannelFast(r *bitReader, sr *symbolReader, tree *maTree, c *modChann
 			if needWP {
 				var wpProp int32
 
-				wpPred, wpProp = wp.predictAndProperty(x, y, &d)
+				wpPred, wpProp = wp.predictAndProperty(x, &d)
 				props[wpProperty] = wpProp
 			}
 
@@ -1181,7 +1247,7 @@ func decodeChannelFast(r *bitReader, sr *symbolReader, tree *maTree, c *modChann
 			val := int32(guess + int64(n.child)*int64(dec))
 
 			if needWP {
-				wp.updateErrors(val, x, y)
+				wp.updateErrors(val, x)
 			}
 
 			row[x] = val
@@ -1199,6 +1265,385 @@ func decodeChannelFast(r *bitReader, sr *symbolReader, tree *maTree, c *modChann
 	if fastANS {
 		sr.ans.state = st
 	}
+}
+
+// nearPropertyMask marks the properties decodeChannelNear supplies: the four
+// neighborhood differences and the weighted-predictor property.
+const nearPropertyMask = 1<<9 | 1<<10 | 1<<11 | 1<<12 | 1<<wpProperty
+
+// A compiled channel tree turns the per-pixel tree walk of a
+// decodeChannelNear channel into a small dispatch: each entry either is a
+// leaf, resolves one split to two leaves, or resolves two split levels at once
+// by carrying the parent's split and both children's splits, so a step costs
+// one entry load instead of two dependent node loads. Entry 0 is a jump to the
+// root, and the entries of a multi-level step are copies, so a compiled tree
+// never refers back into the source nodes.
+const (
+	nearKindLeaf = iota
+	nearKindPair
+	nearKindQuad
+
+	maxNearEntries = 1 << 12
+	maxNearDepth   = 1 << 8
+)
+
+type nearQuad struct {
+	ah     *ansHistogram
+	huCfg  *hybridUint
+	p0, t0 int32
+	pL, tL int32
+	pR, tR int32
+	next   uint32
+	val    int32
+	mul    uint32
+	kind   uint8
+	pred   uint8
+}
+
+// nearCompiler builds the compiled channel tree for one channel from the
+// validated tree, resolving the channel- and stream-static properties as it
+// goes and reusing one entry per distinct leaf.
+type nearCompiler struct {
+	nodes []treeNode
+	ctx   *histograms
+	fixed [2]int32
+	out   []nearQuad
+}
+
+// leafEntry returns the entry index for leaf n, appending it when new.
+func (c *nearCompiler) leafEntry(n *treeNode) uint32 {
+	cl := c.ctx.contextMap[n.id]
+
+	for i := range c.out {
+		if e := &c.out[i]; e.kind == nearKindLeaf && e.pred == n.predictor() &&
+			e.val == n.val && e.mul == n.child && e.ah == &c.ctx.ans.histograms[cl] {
+			return uint32(i)
+		}
+	}
+
+	idx := uint32(len(c.out))
+	c.out = append(c.out, nearQuad{
+		kind:  nearKindLeaf,
+		pred:  n.predictor(),
+		val:   n.val,
+		mul:   n.child,
+		ah:    &c.ctx.ans.histograms[cl],
+		huCfg: &c.ctx.uintConfigs[cl],
+	})
+
+	return idx
+}
+
+// resolve follows the channel- and stream-static splits at node i and returns
+// the first node whose property varies per pixel.
+func (c *nearCompiler) resolve(i uint32) (uint32, bool) {
+	for range maxNearDepth {
+		n := &c.nodes[i]
+		if n.property != 0 && n.property != 1 {
+			return i, true
+		}
+
+		i = n.child
+		if c.fixed[n.property] <= n.val {
+			i++
+		}
+	}
+
+	return 0, false
+}
+
+// compile appends the entries for node i and returns the index of its entry.
+func (c *nearCompiler) compile(i uint32, depth int) (uint32, bool) {
+	if depth > maxNearDepth || len(c.out) > maxNearEntries-8 {
+		return 0, false
+	}
+
+	i, ok := c.resolve(i)
+	if !ok {
+		return 0, false
+	}
+
+	n := &c.nodes[i]
+	if n.property < 0 {
+		return c.leafEntry(n), true
+	}
+	if n.property >= 64 {
+		return 0, false
+	}
+
+	left, okL := c.resolve(n.child)
+	if !okL {
+		return 0, false
+	}
+
+	right, okR := c.resolve(n.child + 1)
+	if !okR {
+		return 0, false
+	}
+
+	ln, rn := &c.nodes[left], &c.nodes[right]
+
+	if ln.property < 0 && rn.property < 0 {
+		// A split whose both sides are leaves resolves to two adjoining
+		// outcome entries selected by one comparison.
+		lidx, ridx := c.leafEntry(ln), c.leafEntry(rn)
+		if len(c.out) > maxNearEntries-4 {
+			return 0, false
+		}
+
+		block := uint32(len(c.out))
+		c.out = append(c.out, c.out[lidx], c.out[ridx])
+
+		idx := uint32(len(c.out))
+		c.out = append(c.out, nearQuad{
+			kind: nearKindPair,
+			p0:   n.property, t0: n.val,
+			next: block,
+		})
+
+		return idx, true
+	}
+
+	var slots [4]uint32
+
+	for b0, child := range [2]uint32{left, right} {
+		cn := &c.nodes[child]
+		if cn.property < 0 {
+			li := c.leafEntry(cn)
+			slots[2*b0], slots[2*b0+1] = li, li
+
+			continue
+		}
+		if cn.property >= 64 {
+			return 0, false
+		}
+
+		for b := range 2 {
+			idx, ok := c.compile(cn.child+uint32(b), depth+2)
+			if !ok {
+				return 0, false
+			}
+
+			slots[2*b0+b] = idx
+		}
+	}
+
+	block := uint32(len(c.out))
+	if int(block)+4 > maxNearEntries {
+		return 0, false
+	}
+
+	for _, si := range slots {
+		c.out = append(c.out, c.out[si])
+	}
+
+	pL, tL := ln.property, ln.val
+	if ln.property < 0 {
+		pL, tL = 0, 0
+	}
+
+	pR, tR := rn.property, rn.val
+	if rn.property < 0 {
+		pR, tR = 0, 0
+	}
+
+	idx := uint32(len(c.out))
+	c.out = append(c.out, nearQuad{
+		kind: nearKindQuad,
+		p0:   n.property, t0: n.val,
+		pL: pL, tL: tL,
+		pR: pR, tR: tR,
+		next: block,
+	})
+
+	return idx, true
+}
+
+// compileNear builds the compiled channel tree for the subtree that applies to
+// one channel, or reports ok false when the tree leaves the supported shape.
+func (m *modImage) compileNear(tree *maTree, chan_, streamID int, scratch *[]nearQuad) ([]nearQuad, bool) {
+	c := nearCompiler{
+		nodes: tree.nodes,
+		ctx:   &tree.histograms,
+		fixed: [2]int32{int32(chan_), int32(streamID)},
+		out:   (*scratch)[:0],
+	}
+
+	// Reserve entry 0 as a jump so every compiled tree starts at a fixed
+	// index; the root entry follows it.
+	c.out = append(c.out, nearQuad{kind: nearKindPair, next: 1})
+
+	root, ok := c.compile(0, 0)
+	if !ok {
+		return nil, false
+	}
+
+	c.out[0].next = root
+	*scratch = c.out
+
+	return c.out, true
+}
+
+// nearLeafAt walks the compiled tree for one pixel and returns its leaf entry.
+// Entry 0 is the reserved jump to the root.
+func nearLeafAt(quads []nearQuad, props []int32) *nearQuad {
+	idx := quads[0].next
+
+	for {
+		e := &quads[idx]
+
+		switch e.kind {
+		case nearKindLeaf:
+			return e
+		case nearKindPair:
+			idx = e.next + boolToUint(props[e.p0] <= e.t0)
+		default:
+			if props[e.p0] <= e.t0 {
+				if props[e.pR] <= e.tR {
+					idx = e.next + 3
+				} else {
+					idx = e.next + 2
+				}
+			} else if props[e.pL] <= e.tL {
+				idx = e.next + 1
+			} else {
+				idx = e.next
+			}
+		}
+	}
+}
+
+// boolToUint is 1 for true and 0 for false without a branch.
+func boolToUint(b bool) uint32 {
+	if b {
+		return 1
+	}
+
+	return 0
+}
+
+// decodeChannelNear decodes a channel whose subtree reads only the
+// neighborhood differences and the weighted-predictor property and whose
+// leaves all predict with the gradient or the weighted predictor, which lets
+// the interior of every row keep just the west, north, northwest and
+// northeast neighbors in play and resolve the tree through its compiled form.
+// Leaf offsets and multipliers stay general, and the entropy decoder is the
+// shared one.
+func (m *modImage) decodeChannelNear(r *bitReader, sr *symbolReader, c *modChannel,
+	quads []nearQuad, needWP bool, wp *wpState, props []int32,
+) {
+	st := sr.ans.state
+
+	for y := range c.h {
+		row := c.row(y)
+
+		if needWP {
+			wp.beginRow(y)
+		}
+
+		rowTop := row
+		if y > 0 {
+			rowTop = c.row(y - 1)
+		}
+
+		switch {
+		case y < 2 || c.w < 3:
+			for x := range c.w {
+				st = nearPixel(r, c, quads, x, y, row, rowTop, props, wp, needWP, st)
+			}
+		default:
+			st = nearPixel(r, c, quads, 0, y, row, rowTop, props, wp, needWP, st)
+
+			for x := 1; x < c.w-1; x++ {
+				w := row[x-1]
+				n := rowTop[x]
+				nw := rowTop[x-1]
+				ne := rowTop[x+1]
+
+				props[9] = w + n - nw
+				props[10] = w - nw
+				props[11] = nw - n
+				props[12] = n - ne
+
+				wpPred := int64(0)
+				if needWP {
+					var wpProp int32
+
+					d := predData{left: w, top: n, topleft: nw, topright: ne}
+					wpPred, wpProp = wp.predictAndProperty(x, &d)
+					props[wpProperty] = wpProp
+				}
+
+				leaf := nearLeafAt(quads, props)
+
+				guess := wpPred
+				if leaf.pred != predWeighted {
+					guess = clampedGradient(int64(w), int64(n), int64(nw))
+				}
+
+				sym, next := decodeANSCluster(leaf.ah, leaf.huCfg, r, st)
+				st = next
+
+				val := int32(guess + int64(leaf.mul)*int64(unpackSigned(sym)) + int64(leaf.val))
+
+				if needWP {
+					wp.updateErrors(val, x)
+				}
+
+				row[x] = val
+			}
+
+			st = nearPixel(r, c, quads, c.w-1, y, row, rowTop, props, wp, needWP, st)
+		}
+
+		if r.err() != nil {
+			sr.ans.state = st
+
+			return
+		}
+	}
+
+	sr.ans.state = st
+}
+
+// nearPixel decodes one pixel of a decodeChannelNear channel, spelling out the
+// neighbors it needs for the first rows and the edge columns.
+func nearPixel(r *bitReader, c *modChannel, quads []nearQuad, x, y int,
+	row, rowTop []int32, props []int32, wp *wpState, needWP bool, st uint32,
+) uint32 {
+	d := predictionAt(c, x, y)
+
+	props[9] = d.left + d.top - d.topleft
+	props[10] = d.left - d.topleft
+	props[11] = d.topleft - d.top
+	props[12] = d.top - d.topright
+
+	wpPred := int64(0)
+	if needWP {
+		var wpProp int32
+
+		wpPred, wpProp = wp.predictAndProperty(x, &d)
+		props[wpProperty] = wpProp
+	}
+
+	leaf := nearLeafAt(quads, props)
+
+	guess := wpPred
+	if leaf.pred != predWeighted {
+		guess = clampedGradient(int64(d.left), int64(d.top), int64(d.topleft))
+	}
+
+	sym, next := decodeANSCluster(leaf.ah, leaf.huCfg, r, st)
+
+	val := int32(guess + int64(leaf.mul)*int64(unpackSigned(sym)) + int64(leaf.val))
+
+	if needWP {
+		wp.updateErrors(val, x)
+	}
+
+	row[x] = val
+
+	return next
 }
 
 // decodeChannelSubtree decodes a general modular channel whose per-channel
@@ -1227,6 +1672,10 @@ func (m *modImage) decodeChannelSubtree(r *bitReader, sr *symbolReader, tree *ma
 
 		prevGrad := int32(0)
 		base[2] = int32(y)
+
+		if needWP {
+			wp.beginRow(y)
+		}
 
 		row := c.row(y)
 
@@ -1275,7 +1724,7 @@ func (m *modImage) decodeChannelSubtree(r *bitReader, sr *symbolReader, tree *ma
 			if needWP {
 				var wpProp int32
 
-				wpPred, wpProp = wp.predictAndProperty(x, y, &d)
+				wpPred, wpProp = wp.predictAndProperty(x, &d)
 				base[wpProperty] = wpProp
 			}
 
@@ -1312,7 +1761,7 @@ func (m *modImage) decodeChannelSubtree(r *bitReader, sr *symbolReader, tree *ma
 			val := int32(guess + int64(leaf.child)*int64(dec))
 
 			if needWP {
-				wp.updateErrors(val, x, y)
+				wp.updateErrors(val, x)
 			}
 
 			row[x] = val
@@ -1471,6 +1920,10 @@ func (m *modImage) invPalette(r *bitReader, t *modTransform, wph *weightedHeader
 		for y := range out.h {
 			orow := out.row(y)
 
+			if wp != nil {
+				wp.beginRow(y)
+			}
+
 			for x := range out.w {
 				i := indices[y*w+x]
 				entry := paletteValue(pal, i, c, paletteSize, bitDepth)
@@ -1479,7 +1932,7 @@ func (m *modImage) invPalette(r *bitReader, t *modTransform, wph *weightedHeader
 
 				var wpPred int64
 				if wp != nil {
-					wpPred, _ = wp.predictAndProperty(x, y, &d)
+					wpPred, _ = wp.predictAndProperty(x, &d)
 				}
 
 				val := int64(entry)
@@ -1490,7 +1943,7 @@ func (m *modImage) invPalette(r *bitReader, t *modTransform, wph *weightedHeader
 				orow[x] = int32(val)
 
 				if wp != nil {
-					wp.updateErrors(orow[x], x, y)
+					wp.updateErrors(orow[x], x)
 				}
 			}
 		}
