@@ -236,7 +236,7 @@ func errorWeight(err, w uint32) uint32 {
 	return 4 + ((w * divLookup[(err>>shift)&63]) >> shift)
 }
 
-func (s *wpState) predictAndProperty(x int, d *predData) (int64, int32) {
+func (s *wpState) predictAndPropertyGo(x int, d *predData) (int64, int32) {
 	posNE := x
 	if x+1 < s.xsize {
 		posNE = x + 1
@@ -327,7 +327,7 @@ func (s *wpState) predictAndProperty(x int, d *predData) (int64, int32) {
 	return (pred + predictionRound) >> predExtraBits, int32(p)
 }
 
-func (s *wpState) updateErrors(correct int32, x int) {
+func (s *wpState) updateErrorsGo(correct int32, x int) {
 	val := int64(correct) << predExtraBits
 	s.curErr[x+1] = int32(s.pred - val)
 
