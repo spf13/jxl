@@ -100,12 +100,13 @@ func sort4(m *[4]float32) {
 	}
 }
 
-func (f *frame) diffPrecompute(pre []float32, pw, ph int) {
+// diffPrecompute fills the quarter-resolution rows qy0 to qy1 of pre, using
+// acc, one row wide, as scratch.
+func (f *frame) diffPrecompute(pre, acc []float32, pw, qy0, qy1 int) {
 	v := f.vardct
 	w, h := v.bw*blockDim, v.bh*blockDim
-	acc := make([]float32, w)
 
-	for y := range h {
+	for y := 4 * qy0; y < 4*qy1; y++ {
 		up := v.pixels[1][max(y-1, 0)*w:]
 		down := v.pixels[1][min(y+1, h-1)*w:]
 		row := v.pixels[1][y*w:]
@@ -134,7 +135,8 @@ func (f *frame) diffPrecompute(pre []float32, pw, ph int) {
 	}
 }
 
-func (f *frame) fuzzyErosion(distance float32, pre []float32, pw, ph int, field []float32) {
+// fuzzyErosion fills the field rows of block rows by0 to by1.
+func (f *frame) fuzzyErosion(distance float32, pre []float32, pw, ph, by0, by1 int, field []float32) {
 	v := f.vardct
 
 	base := [4]float32{0.125, 0.1, 0.09, 0.06}
@@ -160,7 +162,7 @@ func (f *frame) fuzzyErosion(distance float32, pre []float32, pw, ph int, field 
 		mul[i] *= norm
 	}
 
-	for fy := range ph {
+	for fy := 2 * by0; fy < 2*by1; fy++ {
 		up := pre[max(fy-1, 0)*pw:]
 		down := pre[min(fy+1, ph-1)*pw:]
 		row := pre[fy*pw:]
@@ -301,19 +303,43 @@ func (f *frame) flatQuantField(distance float32) []float32 {
 	return field
 }
 
-func (f *frame) adaptiveQuantField(distance, strength float32) []float32 {
+// adaptiveQuantField computes the per-block quant field with up to threads
+// goroutines. Each pass writes only the rows of its own band and the erosion
+// pass reads the precompute rows of its neighbors, so the passes are
+// separated by a barrier and the field does not depend on the thread count.
+func (f *frame) adaptiveQuantField(distance, strength float32, threads int) []float32 {
 	v := f.vardct
 	pw, ph := v.bw*2, v.bh*2
 
 	pre := make([]float32, pw*ph)
 	field := make([]float32, v.bw*v.bh)
 
-	f.diffPrecompute(pre, pw, ph)
-	f.fuzzyErosion(distance, pre, pw, ph, field)
+	accs := make([][]float32, bandWorkers(threads, ph, 2*xybBandBlocks))
+
+	overBands(threads, ph, 2*xybBandBlocks, func(wk, qy0, qy1 int) {
+		if accs[wk] == nil {
+			accs[wk] = make([]float32, v.bw*blockDim)
+		}
+
+		f.diffPrecompute(pre, accs[wk], pw, qy0, qy1)
+	})
 
 	mul, add := quantFieldScale(distance)
 
-	for by := range v.bh {
+	overBands(threads, v.bh, xybBandBlocks, func(_, by0, by1 int) {
+		f.fuzzyErosion(distance, pre, pw, ph, by0, by1, field)
+		f.modulateQuantField(field, strength, mul, add, by0, by1)
+	})
+
+	return field
+}
+
+// modulateQuantField turns the eroded mask of block rows by0 to by1 into
+// their quant field.
+func (f *frame) modulateQuantField(field []float32, strength, mul, add float32, by0, by1 int) {
+	v := f.vardct
+
+	for by := by0; by < by1; by++ {
 		for bx := range v.bw {
 			x, y := bx*blockDim, by*blockDim
 			pos := by*v.bw + bx
@@ -325,8 +351,6 @@ func (f *frame) adaptiveQuantField(distance, strength float32) []float32 {
 			field[pos] = expf(out*strength)*mul + add
 		}
 	}
-
-	return field
 }
 
 func meanMaxMixer(distance float32) float32 {
@@ -404,12 +428,12 @@ func initialQuantDC(distance float32) float32 {
 	return min(aqDCQuant/dc, 50)
 }
 
-func (f *frame) setQuantField(distance, strength float32) {
+func (f *frame) setQuantField(distance, strength float32, threads int) {
 	v := f.vardct
 
 	v.quantField = f.flatQuantField(distance)
 	if strength != 0 {
-		v.quantField = f.adaptiveQuantField(distance, strength)
+		v.quantField = f.adaptiveQuantField(distance, strength, threads)
 	}
 
 	quantDC := initialQuantDC(distance)

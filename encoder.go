@@ -59,62 +59,87 @@ func newEncodeFrame(m *imageMetadata, t *customTransformData, w, h int) (*frame,
 	return f, nil
 }
 
-func (f *frame) fillXYB(fwd *xybForward, src rowSource, w, h int) {
+// fillXYB converts src to the padded XYB planes. Block rows are independent,
+// so up to threads goroutines convert bands of them; every sample goes through
+// the same arithmetic in the same order, so the planes do not depend on the
+// thread count. A source that is not safe to read concurrently, one over an
+// arbitrary image.Image.At, is read from one goroutine; the passes below that
+// only touch the planes still band.
+func (f *frame) fillXYB(fwd *xybForward, src rowSource, w, h, threads int) {
 	v := f.vardct
 	stride := v.bw * blockDim
-	n := v.bh * blockDim * stride
+	rows := v.bh * blockDim
 
-	var row [3][]float32
-
-	for c := range 3 {
-		row[c] = make([]float32, w)
+	readThreads := threads
+	if !src.safe {
+		readThreads = 1
 	}
 
-	for y := range v.bh * blockDim {
+	rowBufs := make([][3][]float32, bandWorkers(readThreads, v.bh, xybBandBlocks))
+
+	overBands(readThreads, v.bh, xybBandBlocks, func(wk, by0, by1 int) {
+		row := &rowBufs[wk]
+
+		if row[0] == nil {
+			for c := range 3 {
+				row[c] = make([]float32, w)
+			}
+		}
+
+		for y := by0 * blockDim; y < min(by1*blockDim, h); y++ {
+			o := y * stride
+
+			src.rows(y, row)
+
+			for x := range w {
+				r, g, b := row[0][x], row[1][x], row[2][x]
+
+				v.pixels[0][o+x] = (fwd.inv[0]*r + fwd.inv[1]*g + fwd.inv[2]*b - fwd.scaledBias[0]) /
+					fwd.intensityScale
+				v.pixels[1][o+x] = (fwd.inv[3]*r + fwd.inv[4]*g + fwd.inv[5]*b - fwd.scaledBias[1]) /
+					fwd.intensityScale
+				v.pixels[2][o+x] = (fwd.inv[6]*r + fwd.inv[7]*g + fwd.inv[8]*b - fwd.scaledBias[2]) /
+					fwd.intensityScale
+			}
+
+			for c := range 3 {
+				edge := v.pixels[c][o+w-1]
+
+				for x := w; x < stride; x++ {
+					v.pixels[c][o+x] = edge
+				}
+			}
+		}
+	})
+
+	// The rows below the image repeat its last row; they straddle at most
+	// one band boundary, so copy them once every band is converted.
+	for y := h; y < rows; y++ {
 		o := y * stride
 
-		if y >= h {
-			for c := range 3 {
-				copy(v.pixels[c][o:o+stride], v.pixels[c][o-stride:o])
-			}
-
-			continue
+		for c := range 3 {
+			copy(v.pixels[c][o:o+stride], v.pixels[c][(h-1)*stride:h*stride])
 		}
+	}
 
-		src(y, &row)
-
-		for x := range w {
-			r, g, b := row[0][x], row[1][x], row[2][x]
-
-			v.pixels[0][o+x] = (fwd.inv[0]*r + fwd.inv[1]*g + fwd.inv[2]*b - fwd.scaledBias[0]) /
-				fwd.intensityScale
-			v.pixels[1][o+x] = (fwd.inv[3]*r + fwd.inv[4]*g + fwd.inv[5]*b - fwd.scaledBias[1]) /
-				fwd.intensityScale
-			v.pixels[2][o+x] = (fwd.inv[6]*r + fwd.inv[7]*g + fwd.inv[8]*b - fwd.scaledBias[2]) /
-				fwd.intensityScale
-		}
+	// A band spans whole block rows, a multiple of 64 samples, so cbrtPlane
+	// takes the same vector path on every band as on the whole plane.
+	overBands(threads, v.bh, xybBandBlocks, func(_, by0, by1 int) {
+		lo, hi := by0*blockDim*stride, by1*blockDim*stride
 
 		for c := range 3 {
-			edge := v.pixels[c][o+w-1]
-
-			for x := w; x < stride; x++ {
-				v.pixels[c][o+x] = edge
-			}
+			cbrtPlane(v.pixels[c][lo:hi])
 		}
-	}
 
-	for c := range 3 {
-		cbrtPlane(v.pixels[c][:n])
-	}
+		for i := lo; i < hi; i++ {
+			l := v.pixels[0][i] + fwd.biasCbrt[0]
+			m := v.pixels[1][i] + fwd.biasCbrt[1]
 
-	for i := range n {
-		l := v.pixels[0][i] + fwd.biasCbrt[0]
-		m := v.pixels[1][i] + fwd.biasCbrt[1]
-
-		v.pixels[0][i] = (l - m) / 2
-		v.pixels[1][i] = (l + m) / 2
-		v.pixels[2][i] += fwd.biasCbrt[2]
-	}
+			v.pixels[0][i] = (l - m) / 2
+			v.pixels[1][i] = (l + m) / 2
+			v.pixels[2][i] += fwd.biasCbrt[2]
+		}
+	})
 }
 
 func (f *frame) blockToScratch(s *dctScratch, t hfTransform, bx, by int, lf *[3][]float32) bool {
@@ -375,7 +400,10 @@ func (f *frame) chooseTransforms(scratch []dctScratch, candidates []hfTransform)
 	})
 }
 
-func (f *frame) transformGroup(s *dctScratch, g int) bool {
+// transformGroup quantizes the blocks of group g into s. With storeLF it also
+// records their LF coefficients in v.lf; the second pass leaves v.lf alone, so
+// the LF sections can be encoded concurrently with it.
+func (f *frame) transformGroup(s *dctScratch, g int, storeLF bool) bool {
 	v := f.vardct
 	rc := f.blockGroupRect(g)
 	lf := newLFBuffers()
@@ -398,10 +426,12 @@ func (f *frame) transformGroup(s *dctScratch, g int) bool {
 				return false
 			}
 
-			for c := range 3 {
-				for iy := range cy {
-					for ix := range cx {
-						v.lf[c][(y+iy)*v.bw+x+ix] = lf[c][iy*cx+ix]
+			if storeLF {
+				for c := range 3 {
+					for iy := range cy {
+						for ix := range cx {
+							v.lf[c][(y+iy)*v.bw+x+ix] = lf[c][iy*cx+ix]
+						}
 					}
 				}
 			}
@@ -463,6 +493,32 @@ func reserveGroups(sections []*bitWriter, perGroup []int, bits int) {
 	}
 }
 
+// lfAlongside runs the LF section stream lf beside fn, the entropy tables and
+// the second AC group pass, within the caller's thread budget n. The LF stream
+// holds one goroutine, so fn gets n-1 workers and the two never run more than
+// n goroutines at once. With one thread, or when fn reads what the LF encode
+// writes, the two run in sequence and fn keeps all n.
+func lfAlongside(n int, alongside bool, lf func(), fn func(workers int) error) error {
+	if !alongside || n < 2 {
+		lf()
+
+		return fn(n)
+	}
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		lf()
+	}()
+
+	err := fn(n - 1)
+	<-done
+
+	return err
+}
+
 func (f *frame) encodeSections(scratch []dctScratch) ([][]byte, error) {
 	numLF := f.hdr.numLFGroups()
 	numGroups := f.hdr.numGroups()
@@ -477,7 +533,7 @@ func (f *frame) encodeSections(scratch []dctScratch) ([][]byte, error) {
 	perGroup := make([]int, numGroups)
 
 	err := overTasks(nw, numGroups, func(w, g int) error {
-		if !f.transformGroup(&scratch[w], g) {
+		if !f.transformGroup(&scratch[w], g, true) {
 			return ErrUnsupported
 		}
 
@@ -512,44 +568,54 @@ func (f *frame) encodeSections(scratch []dctScratch) ([][]byte, error) {
 
 	f.encodeLFGlobal(sections[0], &groupHeader{wp: defaultWeightedHeader()}, nil, nil)
 
-	for g := range numLF {
-		f.encodeVarDCTLF(sections[1+g], g, &hdr, lfTree)
-		f.encodeHFMetadata(sections[1+g], g, &hdr, metaTree)
-	}
-
-	codes := f.encodeHFGlobal(sections[1+numLF], hist, counts)
-
-	if err := sections[1+numLF].err(); err != nil {
-		return nil, err
-	}
-
-	hist.resize(f.acContexts() + zeroDensityContextLimit - zeroDensityContextCount)
-
-	reserveGroups(sections[2+numLF:], perGroup, codedBits(hist, counts, codes))
-
-	writers := make([]symbolWriter, nw)
-
-	dim := f.hdr.groupDim()
-	gx, _ := f.hdr.sizeGroups()
-	minShift, maxShift := f.hdr.pass.bracket(0)
-
-	err = overTasks(nw, numGroups, func(w, g int) error {
-		if !f.transformGroup(&scratch[w], g) {
-			return ErrUnsupported
+	// The LF groups are one serial stream of work that only the frame size
+	// splits, so it runs beside the AC groups rather than ahead of them. The
+	// AC pass reads v.quantLF, which the LF encode writes when LF contexts are
+	// in use; only then must it finish first.
+	encodeLF := func() {
+		for g := range numLF {
+			f.encodeVarDCTLF(sections[1+g], g, &hdr, lfTree)
+			f.encodeHFMetadata(sections[1+g], g, &hdr, metaTree)
 		}
+	}
 
-		sec := sections[2+numLF+g]
+	alongside := nw > 1 && f.vardct.bctx.numLFContexts <= 1
 
-		if err := f.encodeVarDCTGroup(sec, g, &scratch[w], hist, codes, &writers[w], 0); err != nil {
+	err = lfAlongside(nw, alongside, encodeLF, func(workers int) error {
+		codes := f.encodeHFGlobal(sections[1+numLF], hist, counts)
+
+		if err := sections[1+numLF].err(); err != nil {
 			return err
 		}
 
-		if len(f.modular.channels) != 0 {
-			f.encodeModularGroup(sec, f.groupRect(g%gx, g/gx, dim), minShift, maxShift,
-				1+numLF*3+numQuantTables+g)
-		}
+		hist.resize(f.acContexts() + zeroDensityContextLimit - zeroDensityContextCount)
 
-		return sec.err()
+		reserveGroups(sections[2+numLF:], perGroup, codedBits(hist, counts, codes))
+
+		writers := make([]symbolWriter, workers)
+
+		dim := f.hdr.groupDim()
+		gx, _ := f.hdr.sizeGroups()
+		minShift, maxShift := f.hdr.pass.bracket(0)
+
+		return overTasks(workers, numGroups, func(w, g int) error {
+			if !f.transformGroup(&scratch[w], g, false) {
+				return ErrUnsupported
+			}
+
+			sec := sections[2+numLF+g]
+
+			if err := f.encodeVarDCTGroup(sec, g, &scratch[w], hist, codes, &writers[w], 0); err != nil {
+				return err
+			}
+
+			if len(f.modular.channels) != 0 {
+				f.encodeModularGroup(sec, f.groupRect(g%gx, g/gx, dim), minShift, maxShift,
+					1+numLF*3+numQuantTables+g)
+			}
+
+			return sec.err()
+		})
 	})
 	if err != nil {
 		return nil, err
@@ -651,10 +717,12 @@ func encodeVarDCTImage(src rowSource, w, h int, p encodeParams) ([]byte, error) 
 		strength = 0
 	}
 
-	f.fillXYB(&fwd, src, w, h)
-	f.setQuantField(p.distance, strength)
+	threads := numThreads(p.threads)
 
-	scratch := make([]dctScratch, min(numThreads(p.threads), f.hdr.numGroups()))
+	f.fillXYB(&fwd, src, w, h, threads)
+	f.setQuantField(p.distance, strength, threads)
+
+	scratch := make([]dctScratch, min(threads, f.hdr.numGroups()))
 
 	for i := range scratch {
 		scratch[i].alloc(f)
@@ -1037,7 +1105,10 @@ type EncodeOptions struct {
 	// Distance.
 	Lossless bool
 	// Threads bounds the goroutines encoding one frame. Zero means GOMAXPROCS,
-	// one encodes serially.
+	// one encodes serially. Any other value reads the pixels of the stdlib
+	// image types from several goroutines at once; any other image.Image is
+	// read from one goroutine, since its At need not be safe to call
+	// concurrently.
 	Threads int
 	// Color is the CICP color space of the input, ColorSRGB by default.
 	// With ColorSRGB and ColorDisplayP3, 16-bit samples are sRGB transfer
@@ -1147,10 +1218,19 @@ func linearizerFor(c ColorSpace) func(uint32) float32 {
 	}
 }
 
-type rowSource func(y int, rgb *[3][]float32)
+// rowSource reads row y of RGB samples into rgb. safe reports whether rows may
+// run on several goroutines at once: the stdlib pixel accessors only read
+// their image's slices, but an arbitrary image.Image.At need not be safe to
+// call concurrently, so a source built over one stays on a single goroutine.
+type rowSource struct {
+	rows func(y int, rgb *[3][]float32)
+	safe bool
+}
 
+// linearRows converts rows read by at, which must be safe to call from several
+// goroutines at once.
 func linearRows(at func(x, y int) (uint32, uint32, uint32), conv func(uint32) float32) rowSource {
-	return func(y int, rgb *[3][]float32) {
+	return rowSource{safe: true, rows: func(y int, rgb *[3][]float32) {
 		for x := range rgb[0] {
 			r, g, b := at(x, y)
 
@@ -1158,7 +1238,16 @@ func linearRows(at func(x, y int) (uint32, uint32, uint32), conv func(uint32) fl
 			rgb[1][x] = conv(g)
 			rgb[2][x] = conv(b)
 		}
-	}
+	}}
+}
+
+// atRows is linearRows over an arbitrary image.Image.At, which the encoder
+// reads from one goroutine only.
+func atRows(at func(x, y int) (uint32, uint32, uint32), conv func(uint32) float32) rowSource {
+	src := linearRows(at, conv)
+	src.safe = false
+
+	return src
 }
 
 type alphaSource struct {
@@ -1287,6 +1376,12 @@ func imageRowsFor(m image.Image, conv func(uint32) float32) rowSource {
 
 			return r, g, bl
 		})
+	case *image.Gray16:
+		return linear(func(x, y int) (uint32, uint32, uint32) {
+			r, g, bl, _ := src.Gray16At(b.Min.X+x, b.Min.Y+y).RGBA()
+
+			return r, g, bl
+		})
 	case *image.YCbCr:
 		return linear(func(x, y int) (uint32, uint32, uint32) {
 			r, g, bl, _ := src.YCbCrAt(b.Min.X+x, b.Min.Y+y).RGBA()
@@ -1294,11 +1389,13 @@ func imageRowsFor(m image.Image, conv func(uint32) float32) rowSource {
 			return r, g, bl
 		})
 	default:
-		return linear(func(x, y int) (uint32, uint32, uint32) {
+		// An arbitrary image.Image reads through At, which need not be safe
+		// to call from several goroutines at once.
+		return atRows(func(x, y int) (uint32, uint32, uint32) {
 			c := color.NRGBA64Model.Convert(m.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA64)
 
 			return uint32(c.R), uint32(c.G), uint32(c.B)
-		})
+		}, conv)
 	}
 }
 

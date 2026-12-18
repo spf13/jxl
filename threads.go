@@ -99,3 +99,24 @@ func overTasks(n, tasks int, fn func(worker, task int) error) error {
 
 	return nil
 }
+
+// xybBandBlocks is the block-row height of one encoder band task: small enough
+// to balance a few dozen workers, large enough that scheduling stays cheap.
+const xybBandBlocks = 4
+
+// overBands splits rows into bands of band rows and runs fn on each band with
+// up to n goroutines, passing the worker index below bandWorkers(n, rows,
+// band) for per-worker scratch. The bands partition rows, so fn may write the
+// rows of its band without synchronization.
+func overBands(n, rows, band int, fn func(worker, y0, y1 int)) {
+	_ = overTasks(n, divCeil(rows, band), func(w, t int) error {
+		fn(w, t*band, min(t*band+band, rows))
+
+		return nil
+	})
+}
+
+// bandWorkers is the number of workers overBands uses.
+func bandWorkers(n, rows, band int) int {
+	return max(1, min(n, divCeil(rows, band)))
+}

@@ -13,17 +13,20 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
 func planeRows(rgb [3][]float32, w int) rowSource {
-	return func(y int, dst *[3][]float32) {
+	return rowSource{safe: true, rows: func(y int, dst *[3][]float32) {
 		for c := range 3 {
 			copy(dst[c], rgb[c][y*w:(y+1)*w])
 		}
-	}
+	}}
 }
 
 func gradientRGB(w, h int) [3][]float32 {
@@ -1930,4 +1933,169 @@ func absDelta(v int) int {
 	}
 
 	return v
+}
+
+// TestLFAlongsideBound pins the encoder's goroutine budget: the LF section
+// stream runs beside the AC group pass within n goroutines, and one thread
+// stays serial.
+func TestLFAlongsideBound(t *testing.T) {
+	for _, n := range []int{1, 2, 3, 4, 8, 32} {
+		for _, alongside := range []bool{false, true} {
+			concurrent := alongside && n > 1
+
+			t.Run(fmt.Sprintf("n=%d/alongside=%t", n, alongside), func(t *testing.T) {
+				var live, peak atomic.Int32
+
+				enter := func() {
+					v := live.Add(1)
+
+					for {
+						if p := peak.Load(); v <= p || peak.CompareAndSwap(p, v) {
+							return
+						}
+					}
+				}
+
+				var lfRan, acRan atomic.Bool
+
+				started := make(chan struct{})
+				release := make(chan struct{})
+
+				lf := func() {
+					lfRan.Store(true)
+					enter()
+
+					defer live.Add(-1)
+
+					if concurrent {
+						close(started)
+						<-release
+					}
+				}
+
+				var workers int
+
+				err := lfAlongside(n, alongside, lf, func(w int) error {
+					workers = w
+					acRan.Store(true)
+
+					if !lfRan.Load() && !concurrent {
+						t.Error("the AC pass ran before the LF stream")
+					}
+
+					if concurrent {
+						<-started
+					}
+
+					// Every worker holds a task at once, so the peak is exact.
+					var meet sync.WaitGroup
+
+					meet.Add(w)
+
+					err := overTasks(w, w, func(_, _ int) error {
+						enter()
+
+						defer live.Add(-1)
+
+						meet.Done()
+						meet.Wait()
+
+						return nil
+					})
+
+					// Let the LF stream finish now that every worker has run.
+					close(release)
+
+					return err
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if !lfRan.Load() || !acRan.Load() {
+					t.Fatalf("lf ran %t, ac ran %t", lfRan.Load(), acRan.Load())
+				}
+
+				if workers < 1 || (concurrent && workers != n-1) || (!concurrent && workers != n) {
+					t.Fatalf("%d AC workers for %d threads", workers, n)
+				}
+
+				if got := int(peak.Load()); got != n {
+					t.Fatalf("%d goroutines at once, want %d", got, n)
+				}
+			})
+		}
+	}
+}
+
+// atOnceImage reports whether its At runs on two goroutines at once. Its
+// calls field is written without synchronization, as a custom image.Image may
+// do: the race detector fails the test if At is ever called concurrently.
+type atOnceImage struct {
+	img     image.Image
+	inAt    atomic.Int32
+	overlap atomic.Bool
+	calls   int
+}
+
+func (m *atOnceImage) ColorModel() color.Model { return m.img.ColorModel() }
+func (m *atOnceImage) Bounds() image.Rectangle { return m.img.Bounds() }
+
+func (m *atOnceImage) At(x, y int) color.Color {
+	if m.inAt.Add(1) != 1 {
+		m.overlap.Store(true)
+	}
+
+	defer m.inAt.Add(-1)
+
+	m.calls++
+
+	runtime.Gosched()
+
+	return m.img.At(x, y)
+}
+
+// TestEncodeCustomImageSerialAt checks that the banded XYB fill reads an
+// arbitrary image.Image from one goroutine only, and that the stdlib pixel
+// types keep the banded path.
+func TestEncodeCustomImageSerialAt(t *testing.T) {
+	base := image.NewNRGBA(image.Rect(0, 0, 256, 256))
+
+	for i := range base.Pix {
+		base.Pix[i] = uint8(i)
+	}
+
+	for _, m := range []image.Image{
+		base,
+		image.NewRGBA(image.Rect(0, 0, 256, 256)),
+		image.NewNRGBA64(image.Rect(0, 0, 256, 256)),
+		image.NewRGBA64(image.Rect(0, 0, 256, 256)),
+		image.NewGray(image.Rect(0, 0, 256, 256)),
+		image.NewGray16(image.Rect(0, 0, 256, 256)),
+		image.NewYCbCr(image.Rect(0, 0, 256, 256), image.YCbCrSubsampleRatio444),
+	} {
+		if !imageRows(m).safe {
+			t.Fatalf("%T: rows are not banded", m)
+		}
+	}
+
+	src := &atOnceImage{img: base}
+
+	if imageRows(src).safe {
+		t.Fatal("rows over a custom image.Image are banded")
+	}
+
+	var buf bytes.Buffer
+
+	if err := Encode(&buf, src, EncodeOptions{Threads: 8, Effort: 1, Distance: 1}); err != nil {
+		t.Fatal(err)
+	}
+
+	if src.overlap.Load() {
+		t.Fatal("At ran on two goroutines at once")
+	}
+
+	if src.calls == 0 {
+		t.Fatal("At never ran")
+	}
 }
