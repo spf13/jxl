@@ -153,3 +153,71 @@ func TestChannelSubtreeWalk(t *testing.T) {
 		t.Fatalf("accepted %d, rejected %d: both paths must be exercised", accepted, rejected)
 	}
 }
+
+// TestModularPrefixNeighborFastPath decodes a prefix-coded stream whose tree
+// splits only on the direct neighbor properties through the compiled dispatch
+// and through the generic walk, requiring identical channels. LZ77 streams
+// share the dispatch's non-ANS symbol path, but the encoder never writes one.
+func TestModularPrefixNeighborFastPath(t *testing.T) {
+	rng := rand.New(rand.NewPCG(211, 223))
+	src := randomModImage(rng, [][2]int{{37, 23}, {37, 23}}, 20)
+
+	tree := &maTree{nodes: serializeTree(&treeSpec{
+		property: 4, val: 2,
+		left: &treeSpec{property: 7, val: 0,
+			left: predictorLeaf(predGradient), right: predictorLeaf(predWest)},
+		right: &treeSpec{property: 6, val: -1,
+			left: predictorLeaf(predNorth), right: predictorLeaf(predGradient)},
+	})}
+	tree.finish()
+
+	var w bitWriter
+
+	src.encodeStream(&w, &groupHeader{wp: defaultWeightedHeader()}, tree, 1)
+	if err := w.err(); err != nil {
+		t.Fatal(err)
+	}
+	if !tree.histograms.usePrefix {
+		t.Fatal("encoder picked ANS coding; the test needs a prefix stream")
+	}
+
+	data := append(w.bytes(), 0, 0, 0, 0, 0, 0, 0, 0)
+
+	before := modularNeighborDecodes.Load()
+
+	fast := emptyLike(src)
+
+	r := newBitReader(data)
+	fast.decodeStream(r, nil, nil, 1)
+	if err := r.err(); err != nil {
+		t.Fatal(err)
+	}
+
+	if n := modularNeighborDecodes.Load() - before; n != int64(len(src.channels)) {
+		t.Fatalf("compiled dispatch decoded %d channels, want %d", n, len(src.channels))
+	}
+
+	slow := emptyLike(src)
+
+	withSlowModular(t, func() {
+		r := newBitReader(data)
+		slow.decodeStream(r, nil, nil, 1)
+
+		if err := r.err(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	for i := range src.channels {
+		a, b := fast.channels[i].data, slow.channels[i].data
+		if len(a) != len(b) {
+			t.Fatalf("channel %d length %d, want %d", i, len(a), len(b))
+		}
+
+		for j := range a {
+			if a[j] != b[j] {
+				t.Fatalf("channel %d sample %d: compiled %d, generic %d", i, j, a[j], b[j])
+			}
+		}
+	}
+}

@@ -1,5 +1,7 @@
 package jxl
 
+import "sync/atomic"
+
 type modChannel struct {
 	w, h           int
 	hshift, vshift int
@@ -871,6 +873,14 @@ func (m *modImage) decodeChannel(r *bitReader, sr *symbolReader, tree *maTree,
 				return
 			}
 
+			if used&^channelNeighborMask == 0 && !needWP {
+				if quads, ok := m.compileNear(tree, chan_, streamID, &m.near); ok {
+					m.decodeChannelNeighbor(r, sr, tree, c, quads, used, props)
+
+					return
+				}
+			}
+
 			if used&^nearPropertyMask == 0 && leaf.gradient &&
 				(!needWP || wp.defaultCoefs()) && !sr.useLZ77 && !tree.histograms.usePrefix {
 				if quads, ok := m.compileNear(tree, chan_, streamID, &m.near); ok {
@@ -984,6 +994,10 @@ func (m *modImage) decodeChannel(r *bitReader, sr *symbolReader, tree *maTree,
 // modularFastPath enables decodeChannelFast. Tests turn it off to check the
 // fast path against the generic loop.
 var modularFastPath = true
+
+// modularNeighborDecodes counts the channels decoded through
+// decodeChannelNeighbor, so tests can check the compiled dispatch ran.
+var modularNeighborDecodes atomic.Int64
 
 // maxFastSubtree bounds the nodes channelSubtree inspects per channel, and
 // maxFastDepth the branch depth it follows, so a hostile tree falls back to
@@ -1291,6 +1305,7 @@ type nearQuad struct {
 	ah     *ansHistogram
 	huCfg  *hybridUint
 	p0, t0 int32
+	id     uint32
 	pL, tL int32
 	pR, tR int32
 	next   uint32
@@ -1312,11 +1327,34 @@ type nearCompiler struct {
 
 // leafEntry returns the entry index for leaf n, appending it when new.
 func (c *nearCompiler) leafEntry(n *treeNode) uint32 {
-	cl := c.ctx.contextMap[n.id]
+	prefix := c.ctx.usePrefix
+
+	var ah *ansHistogram
+	var hu *hybridUint
+
+	// A prefix-coded stream has no ANS histograms to resolve; its leaves are
+	// told apart by the context id the symbol reader looks up instead.
+	if !prefix {
+		cl := c.ctx.contextMap[n.id]
+		ah, hu = &c.ctx.ans.histograms[cl], &c.ctx.uintConfigs[cl]
+	}
 
 	for i := range c.out {
-		if e := &c.out[i]; e.kind == nearKindLeaf && e.pred == n.predictor() &&
-			e.val == n.val && e.mul == n.child && e.ah == &c.ctx.ans.histograms[cl] {
+		e := &c.out[i]
+		if e.kind != nearKindLeaf || e.pred != n.predictor() ||
+			e.val != n.val || e.mul != n.child {
+			continue
+		}
+
+		// Every tree leaf has its own id, so an ANS leaf only dedupes on the
+		// cluster its histogram resolves to. Two prefix leaves decode
+		// through their own context map entry and must stay distinct even
+		// when they land on the same cluster.
+		if prefix {
+			if e.id == n.id {
+				return uint32(i)
+			}
+		} else if e.ah == ah {
 			return uint32(i)
 		}
 	}
@@ -1327,8 +1365,9 @@ func (c *nearCompiler) leafEntry(n *treeNode) uint32 {
 		pred:  n.predictor(),
 		val:   n.val,
 		mul:   n.child,
-		ah:    &c.ctx.ans.histograms[cl],
-		huCfg: &c.ctx.uintConfigs[cl],
+		id:    n.id,
+		ah:    ah,
+		huCfg: hu,
 	})
 
 	return idx
@@ -1498,19 +1537,26 @@ func nearLeafAt(quads []nearQuad, props []int32) *nearQuad {
 		case nearKindPair:
 			idx = e.next + boolToUint(props[e.p0] <= e.t0)
 		default:
-			if props[e.p0] <= e.t0 {
-				if props[e.pR] <= e.tR {
-					idx = e.next + 3
-				} else {
-					idx = e.next + 2
-				}
-			} else if props[e.pL] <= e.tL {
-				idx = e.next + 1
-			} else {
-				idx = e.next
-			}
+			idx = nearQuadStep(e, props)
 		}
 	}
+}
+
+// nearQuadStep resolves the two split levels of a quad entry.
+func nearQuadStep(e *nearQuad, props []int32) uint32 {
+	if props[e.p0] <= e.t0 {
+		if props[e.pR] <= e.tR {
+			return e.next + 3
+		}
+
+		return e.next + 2
+	}
+
+	if props[e.pL] <= e.tL {
+		return e.next + 1
+	}
+
+	return e.next
 }
 
 // boolToUint is 1 for true and 0 for false without a branch.
@@ -1644,6 +1690,119 @@ func nearPixel(r *bitReader, c *modChannel, quads []nearQuad, x, y int,
 	row[x] = val
 
 	return next
+}
+
+// channelNeighborMask marks the neighbor properties decodeChannelNeighbor
+// supplies: the absolute values of the north and west neighbors, the neighbors
+// themselves, and west minus the previous pixel's gradient.
+const channelNeighborMask = 1<<4 | 1<<5 | 1<<6 | 1<<7 | 1<<8
+
+// decodeChannelNeighbor decodes a channel whose subtree reads only the direct
+// neighbor properties. Those come straight from the west and north samples, so
+// the loop keeps them in registers, resolves the tree through its compiled
+// form and picks each leaf's prediction with a switch instead of a call. The
+// arithmetic is decodeChannel's, so the output is identical.
+func (m *modImage) decodeChannelNeighbor(r *bitReader, sr *symbolReader, tree *maTree,
+	c *modChannel, quads []nearQuad, used uint64, props []int32,
+) {
+	modularNeighborDecodes.Add(1)
+
+	needGrad := used&(1<<8) != 0
+	fastANS := !sr.useLZ77 && !tree.histograms.usePrefix
+	st := sr.ans.state
+
+	for y := range c.h {
+		row := c.row(y)
+
+		rowTop := row
+		if y > 0 {
+			rowTop = c.row(y - 1)
+		}
+
+		var prevGrad int32
+
+		for x := range c.w {
+			var left, top, topleft int32
+
+			if y > 0 && x > 0 {
+				left, top, topleft = row[x-1], rowTop[x], rowTop[x-1]
+			} else if x > 0 {
+				left = row[x-1]
+				top, topleft = left, left
+			} else if y > 0 {
+				left = rowTop[0]
+				top, topleft = left, left
+			}
+
+			props[4] = absInt32(top)
+			props[5] = absInt32(left)
+			props[6] = top
+			props[7] = left
+
+			if needGrad {
+				props[8] = left - prevGrad
+				prevGrad = left + top - topleft
+			}
+
+			// Walk the compiled tree here rather than through nearLeafAt so
+			// the dispatch stays in this loop instead of a call per pixel.
+			idx := quads[0].next
+
+			var leaf *nearQuad
+			for {
+				e := &quads[idx]
+				if e.kind == nearKindLeaf {
+					leaf = e
+
+					break
+				}
+
+				if e.kind == nearKindPair {
+					idx = e.next + boolToUint(props[e.p0] <= e.t0)
+
+					continue
+				}
+
+				idx = nearQuadStep(e, props)
+			}
+
+			var guess int64
+
+			switch leaf.pred {
+			case predZero:
+			case predWest:
+				guess = int64(left)
+			case predNorth:
+				guess = int64(top)
+			default:
+				guess = predictOneSlow(leaf.pred, predictionAt(c, x, y))
+			}
+
+			var dec int32
+
+			if fastANS {
+				sym, next := decodeANSCluster(leaf.ah, leaf.huCfg, r, st)
+				st = next
+				dec = unpackSigned(sym)
+			} else {
+				dec = sr.readSigned(&tree.histograms, r, int(leaf.id))
+			}
+
+			row[x] = int32(guess + int64(leaf.mul)*int64(dec) + int64(leaf.val))
+		}
+
+		if r.err() != nil {
+			if fastANS {
+				sr.ans.state = st
+			}
+
+			return
+		}
+	}
+
+	if fastANS {
+		sr.ans.state = st
+	}
 }
 
 // decodeChannelSubtree decodes a general modular channel whose per-channel
