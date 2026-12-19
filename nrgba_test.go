@@ -122,3 +122,35 @@ func TestXYBNRGBAMatchesFloatPath(t *testing.T) {
 		})
 	}
 }
+
+// BenchmarkDecodeNRGBA8 measures a decode whose pixels go straight from XYB to
+// 8-bit NRGBA, so the fused row-at-a-time conversion and its allocation win
+// show up in the allocation counts.
+func BenchmarkDecodeNRGBA8(b *testing.B) {
+	data, err := os.ReadFile(filepath.Join("testdata", "streams", "dct_small.jxl"))
+	if err != nil {
+		b.Skip(err)
+	}
+
+	d, err := newBytesDecoder(data, Options{Level: 10, Threads: 1})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	if !d.canXYBNRGBA() {
+		b.Skip("stream does not take the direct path")
+	}
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		img, _, err := DecodeColor(bytes.NewReader(data), Options{Level: 10, Threads: 1})
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		if _, ok := img.(*image.NRGBA); !ok {
+			b.Fatalf("decoded %T", img)
+		}
+	}
+}

@@ -62,7 +62,7 @@ func (d *decoder) canXYBNRGBA() bool {
 	m := &d.hdr.meta
 
 	if !m.xybEncoded || m.color.space == csGray || m.deepOutput() ||
-		m.alphaIndex() >= 0 || m.orient != orIdentity || xybSRGBAsm == nil {
+		m.alphaIndex() >= 0 || m.orient != orIdentity {
 		return false
 	}
 
@@ -94,9 +94,16 @@ func (d *decoder) xybNRGBA8(planes [][]float32) (image.Image, error) {
 	}
 
 	p.mat = mat
-	k := p.srgbConsts()
+
+	// The constant tables are only built when the kernel that reads them is
+	// compiled in, as in xybToRGB.
+	var k *[29][8]float32
 
 	var k512 *[29][16]float32
+
+	if xybSRGBAsm != nil {
+		k = p.srgbConsts()
+	}
 
 	if xybSRGB512Asm != nil {
 		k512 = p.srgbConsts512()
@@ -119,11 +126,15 @@ func (d *decoder) xybNRGBA8(planes [][]float32) (image.Image, error) {
 				}
 			}
 
-			if n > lo8 {
+			// Without the kernel (no AVX2, arm64, -tags=noasm) the scalar
+			// tail below converts the whole row, bit-identically.
+			if xybSRGBAsm != nil && n > lo8 {
 				xybSRGBAsm(&x[lo8], &g[lo8], &b[lo8], n-lo8, k)
+
+				lo8 = n
 			}
 
-			for i := n; i < w; i++ {
+			for i := lo8; i < w; i++ {
 				r, gg, bb := p.apply(x[i], g[i], b[i])
 				x[i], g[i], b[i] = linearToSRGB(r), linearToSRGB(gg), linearToSRGB(bb)
 			}

@@ -158,6 +158,20 @@ func TestIDCTAsmMatchesGo(t *testing.T) {
 	}
 }
 
+// xybTol bounds the difference between the XYB kernels and the portable
+// reference. On GOAMD64=v3 the compiler fuses the reference's matrix
+// multiply-add into FMA, rounding once, where the assembly multiplies and adds
+// separately and the two agree exactly with that unfused evaluation. The
+// matrix sum is a near-cancelling sum of ~unit products, so the fusible
+// rounding is an ULP of those products, and the linear segment of the sRGB
+// transfer scales it by up to 12.92. The bound stays far below an 8-bit step.
+const xybTol = 4e-5
+
+// withinTol reports whether a and b differ by at most xybTol.
+func withinTol(a, b float32) bool {
+	return math.Abs(float64(a)-float64(b)) <= xybTol
+}
+
 func TestXYBAsmMatchesGo(t *testing.T) {
 	if xybSRGBAsm == nil {
 		t.Skip("no kernel compiled in")
@@ -214,7 +228,7 @@ func TestXYBAsmMatchesGo(t *testing.T) {
 			}
 
 			for i := range wx {
-				if gx[i] != wx[i] || gy[i] != wy[i] || gb[i] != wb[i] {
+				if !withinTol(gx[i], wx[i]) || !withinTol(gy[i], wy[i]) || !withinTol(gb[i], wb[i]) {
 					t.Fatalf("wide %v n=%d sample %d: got %v %v %v, want %v %v %v",
 						wide, n, i, gx[i], gy[i], gb[i], wx[i], wy[i], wb[i])
 				}

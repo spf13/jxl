@@ -30,14 +30,6 @@ type decoder struct {
 	frames     int
 	preview    bool
 	workers    []worker
-
-	// xybToNRGBA is set by decodeFirst when the first frame's pixels go
-	// straight to 8-bit NRGBA. decodeFrames then sets xybDirect for a frame
-	// that reaches the output unconverted, and renderFrame reports through
-	// xybPlanes that it left the planes in XYB.
-	xybToNRGBA bool
-	xybDirect  bool
-	xybPlanes  bool
 }
 
 func newDecoder(r io.Reader, o Options) (*decoder, error) {
@@ -227,7 +219,7 @@ func decodeAll(r io.Reader, o Options) (*JXL, error) {
 
 	out := &JXL{Loops: d.loops(), Color: d.colorInfo()}
 
-	err = d.decodeFrames(func(planes [][]float32, delay float64) (bool, error) {
+	err = d.decodeFrames(false, func(planes [][]float32, _ bool, delay float64) (bool, error) {
 		out.Image = append(out.Image, d.toImage(planes))
 		out.Delay = append(out.Delay, delay)
 
@@ -248,10 +240,12 @@ func decodeFirst(r io.Reader, o Options) (image.Image, ColorInfo, error) {
 
 	var img image.Image
 
-	d.xybToNRGBA = d.canXYBNRGBA()
+	// xybToNRGBA is the intent for the frame's pixels to reach the output
+	// still in XYB, converted straight to 8-bit NRGBA.
+	xybToNRGBA := d.canXYBNRGBA()
 
-	err = d.decodeFrames(func(planes [][]float32, _ float64) (bool, error) {
-		if d.xybPlanes {
+	err = d.decodeFrames(xybToNRGBA, func(planes [][]float32, inXYB bool, _ float64) (bool, error) {
+		if inXYB {
 			var err error
 
 			img, err = d.xybNRGBA8(planes)
@@ -313,7 +307,7 @@ func (d *decoder) floats() (*Float, error) {
 	w, h, channels := d.outputSize()
 	fl := &Float{Width: w, Height: h, Channels: channels, Color: d.colorInfo()}
 
-	err := d.decodeFrames(func(planes [][]float32, _ float64) (bool, error) {
+	err := d.decodeFrames(false, func(planes [][]float32, _ bool, _ float64) (bool, error) {
 		fl.Frames = append(fl.Frames, d.interleave(planes))
 
 		return true, nil
@@ -377,7 +371,12 @@ func (d *decoder) loops() int {
 	return int(d.hdr.meta.anim.numLoops)
 }
 
-func (d *decoder) decodeFrames(emit func(planes [][]float32, delay float64) (bool, error)) error {
+// decodeFrames decodes every frame and emits the planes of each one that
+// reaches the output. wantXYB asks for a directly emitted frame to stay in XYB
+// when the frame replaces the whole canvas; emit then reports inXYB, and the
+// planes are still in XYB. When inXYB is false the planes are in the output
+// colour space.
+func (d *decoder) decodeFrames(wantXYB bool, emit func(planes [][]float32, inXYB bool, delay float64) (bool, error)) error {
 	m := &d.hdr.meta
 
 	if m.havePreview {
@@ -421,9 +420,9 @@ func (d *decoder) decodeFrames(emit func(planes [][]float32, delay float64) (boo
 		// Only a frame that replaces the whole canvas reaches the output as
 		// it is; every other frame is blended with, or kept as, a canvas
 		// reference in the canvas colour space, so it must be converted.
-		d.xybDirect = d.xybToNRGBA && direct && !f.hdr.canBeReferenced
+		xybDirect := wantXYB && direct && !f.hdr.canBeReferenced
 
-		planes, err := d.renderFrame(f, channels)
+		planes, inXYB, err := d.renderFrame(f, channels, xybDirect)
 		if err != nil {
 			return err
 		}
@@ -465,7 +464,7 @@ func (d *decoder) decodeFrames(emit func(planes [][]float32, delay float64) (boo
 		if f.hdr.isLast || f.hdr.duration > 0 {
 			emitted++
 
-			more, err := emit(result.planes, f.hdr.delay(&m.anim))
+			more, err := emit(result.planes, inXYB, f.hdr.delay(&m.anim))
 			if err != nil {
 				d.release(result, nil)
 
@@ -560,16 +559,19 @@ func (d *decoder) colorPlanes(f *frame) int {
 	return d.hdr.meta.colorChannels()
 }
 
-func (d *decoder) renderFrame(f *frame, channels int) ([][]float32, error) {
+// renderFrame decodes one frame's planes. keepXYB asks it to leave the planes
+// in XYB instead of converting them, when the frame's colours are XYB and the
+// caller asked for that; inXYB then reports it.
+func (d *decoder) renderFrame(f *frame, channels int, keepXYB bool) ([][]float32, bool, error) {
 	m := &d.hdr.meta
 
-	d.xybPlanes = false
+	inXYB := false
 	cw, ch := f.hdr.size()
 	w, h := f.hdr.sizeUpsampled()
 
 	planes, err := d.toPlanes(f, cw, ch)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	color := d.colorPlanes(f)
@@ -611,7 +613,7 @@ func (d *decoder) renderFrame(f *frame, channels int) ([][]float32, error) {
 	}
 
 	if err := d.applyEPF(f, planes, cw, ch, color, gab); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	d.applyPatches(f, planes, cw, ch)
@@ -630,7 +632,7 @@ func (d *decoder) renderFrame(f *frame, channels int) ([][]float32, error) {
 
 	if f.hdr.ftype == ftLF {
 		if len(planes) < 3 {
-			return nil, ErrInvalid
+			return nil, false, ErrInvalid
 		}
 
 		lf := &refFrame{w: w, h: h, planes: make([][]float32, 3)}
@@ -641,7 +643,7 @@ func (d *decoder) renderFrame(f *frame, channels int) ([][]float32, error) {
 
 		d.lfFrames[f.hdr.lfLevel-1] = lf
 
-		return nil, nil
+		return nil, false, nil
 	}
 
 	if f.hdr.canBeReferenced && f.hdr.saveBeforeCT {
@@ -658,17 +660,17 @@ func (d *decoder) renderFrame(f *frame, channels int) ([][]float32, error) {
 	switch {
 	case f.hdr.doYCbCr:
 		if len(planes) < 3 {
-			return nil, ErrInvalid
+			return nil, false, ErrInvalid
 		}
 		ycbcrToRGB(planes, w, h, d.threads)
 	case m.xybEncoded:
 		if len(planes) < 3 {
-			return nil, ErrInvalid
+			return nil, false, ErrInvalid
 		}
-		if d.xybDirect {
-			d.xybPlanes = true
+		if keepXYB {
+			inXYB = true
 		} else if err := d.xybToRGB(planes, w, h); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 
@@ -676,7 +678,7 @@ func (d *decoder) renderFrame(f *frame, channels int) ([][]float32, error) {
 		planes = append(planes[:m.colorChannels()], planes[color:]...)
 	}
 
-	return planes, nil
+	return planes, inXYB, nil
 }
 
 func (d *decoder) toPlanes(f *frame, w, h int) ([][]float32, error) {

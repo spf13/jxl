@@ -1935,6 +1935,45 @@ func absDelta(v int) int {
 	return v
 }
 
+// TestLFAlongsidePanicJoins holds lfAlongside to joining the LF stream before it
+// unwinds a panic: the stream keeps writing state a recovering caller would
+// otherwise observe in flight.
+func TestLFAlongsidePanicJoins(t *testing.T) {
+	// One P keeps the current goroutine running from the panic until it checks
+	// lfDone, so the check is not a race it can lose.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+
+	for _, n := range []int{2, 3, 8} {
+		var lfDone atomic.Bool
+
+		started := make(chan struct{})
+		proceed := make(chan struct{})
+
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("lfAlongside did not propagate the panic")
+				}
+
+				if !lfDone.Load() {
+					t.Fatalf("n=%d: lf still running after the panic", n)
+				}
+			}()
+
+			lfAlongside(n, true, func() {
+				close(started)
+				<-proceed
+				lfDone.Store(true)
+			}, func(int) error {
+				<-started
+				close(proceed)
+
+				panic("lfAlongside must join lf")
+			})
+		}()
+	}
+}
+
 // TestLFAlongsideBound pins the encoder's goroutine budget: the LF section
 // stream runs beside the AC group pass within n goroutines, and one thread
 // stays serial.

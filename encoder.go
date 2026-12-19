@@ -513,10 +513,12 @@ func lfAlongside(n int, alongside bool, lf func(), fn func(workers int) error) e
 		lf()
 	}()
 
-	err := fn(n - 1)
-	<-done
+	// Join the LF stream even when fn panics: it keeps writing the LF stream
+	// and its own workers' state, and a recovering caller must not observe
+	// that still in flight.
+	defer func() { <-done }()
 
-	return err
+	return fn(n - 1)
 }
 
 func (f *frame) encodeSections(scratch []dctScratch) ([][]byte, error) {
