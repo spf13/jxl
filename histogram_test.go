@@ -1,6 +1,7 @@
 package jxl
 
 import (
+	"math"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -681,6 +682,31 @@ func TestANSTiny(t *testing.T) {
 
 		if err := sr.checkFinalState(&back, r); err != nil {
 			t.Fatalf("%v: final state %v", vals, err)
+		}
+	}
+}
+
+// TestUintConfigCostLargeCount checks that a token count at or above 1<<31
+// stays out of the log-ratio cache instead of turning negative on 32-bit
+// targets and indexing logGen out of range.
+func TestUintConfigCostLargeCount(t *testing.T) {
+	h := newHybridUint(5, 0, 0)
+
+	for _, count := range []uint32{1 << 31, math.MaxUint32} {
+		s := uintCostScratch{
+			tokens:   make([]uint32, 1<<5),
+			logCache: make([]float64, logRatioCacheSize),
+			logGen:   make([]uint32, logRatioCacheSize),
+			gen:      1,
+		}
+
+		cost, ok := uintConfigCost(h, []histEntry{{value: 0, count: count}}, &s,
+			1<<5, float64(count), math.Inf(1))
+		if !ok {
+			t.Fatalf("count %d: config rejected", count)
+		}
+		if math.IsNaN(cost) || math.IsInf(cost, 0) {
+			t.Fatalf("count %d: cost %v", count, cost)
 		}
 	}
 }

@@ -2,6 +2,8 @@ package jxl
 
 import (
 	"fmt"
+	"image"
+	"image/color"
 	"io"
 	"math/rand/v2"
 	"os"
@@ -85,6 +87,53 @@ func BenchmarkEncode(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+func BenchmarkLosslessEncode(b *testing.B) {
+	rgb := texturedImage(640, 480)
+
+	img16 := image.NewNRGBA64(image.Rect(0, 0, 160, 120))
+	var s uint32 = 99991
+	for y := range 120 {
+		for x := range 160 {
+			s = s*1664525 + 1013904223
+			img16.SetNRGBA64(x, y, color.NRGBA64{
+				R: uint16((x*97 + y*53 + int(s>>20)) & 0xffff),
+				G: uint16((x*41 + y*113 + int(s>>19)) & 0xffff),
+				B: uint16((x*71 + y*67 + int(s>>18)) & 0xffff),
+				A: uint16(((x + y) * 89) & 0xffff),
+			})
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		src  image.Image
+		w, h int
+	}{
+		{"rgb8_640x480", rgb, 640, 480},
+		{"nrgba64_160x120", img16, 160, 120},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var pixels int64
+
+			b.ReportAllocs()
+
+			for b.Loop() {
+				if err := Encode(io.Discard, tc.src, EncodeOptions{Lossless: true, Threads: 1}); err != nil {
+					b.Fatal(err)
+				}
+
+				pixels += int64(tc.w) * int64(tc.h)
+			}
+
+			b.StopTimer()
+
+			if n := b.Elapsed().Seconds(); n > 0 {
+				b.ReportMetric(float64(pixels)/n/1e6, "Mpixel/s")
+			}
+		})
 	}
 }
 

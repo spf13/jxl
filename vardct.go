@@ -301,25 +301,51 @@ type dctScratch struct {
 func (s *dctScratch) alloc(f *frame) {
 	dim := f.hdr.groupDim()
 	nb := dim >> 3
-
-	if len(s.coeffs[0]) == dim*dim && len(s.passes) == len(f.vardct.passes) &&
-		(len(s.nonzeros) == 0 || len(s.nonzeros[0][0]) == nb*nb) {
-		return
-	}
+	nCoeffs := dim * dim
+	nBlocks := nb * nb
+	nPasses := len(f.vardct.passes)
 
 	for c := range 3 {
-		s.coeffs[c] = make([]int32, dim*dim)
-		s.block[c] = make([]float32, maxCoeffArea)
+		if cap(s.coeffs[c]) < nCoeffs {
+			s.coeffs[c] = make([]int32, nCoeffs)
+		} else {
+			s.coeffs[c] = s.coeffs[c][:nCoeffs]
+		}
+		if cap(s.block[c]) < maxCoeffArea {
+			s.block[c] = make([]float32, maxCoeffArea)
+		} else {
+			s.block[c] = s.block[c][:maxCoeffArea]
+		}
 	}
 
-	s.scratch = make([]float32, maxCoeffArea+2*maxBlockDim)
-	s.lfBuf = make([]float32, maxCoeffBlocks*maxCoeffBlocks)
-	s.passes = make([]acPass, len(f.vardct.passes))
+	if cap(s.scratch) < maxCoeffArea+2*maxBlockDim {
+		s.scratch = make([]float32, maxCoeffArea+2*maxBlockDim)
+	} else {
+		s.scratch = s.scratch[:maxCoeffArea+2*maxBlockDim]
+	}
+	if cap(s.lfBuf) < maxCoeffBlocks*maxCoeffBlocks {
+		s.lfBuf = make([]float32, maxCoeffBlocks*maxCoeffBlocks)
+	} else {
+		s.lfBuf = s.lfBuf[:maxCoeffBlocks*maxCoeffBlocks]
+	}
+	if cap(s.passes) < nPasses {
+		s.passes = make([]acPass, nPasses)
+	} else {
+		s.passes = s.passes[:nPasses]
+	}
 
-	s.nonzeros = make([][3][]uint32, len(f.vardct.passes))
+	if cap(s.nonzeros) < nPasses {
+		s.nonzeros = make([][3][]uint32, nPasses)
+	} else {
+		s.nonzeros = s.nonzeros[:nPasses]
+	}
 	for i := range s.nonzeros {
 		for c := range 3 {
-			s.nonzeros[i][c] = make([]uint32, nb*nb)
+			if cap(s.nonzeros[i][c]) < nBlocks {
+				s.nonzeros[i][c] = make([]uint32, nBlocks)
+			} else {
+				s.nonzeros[i][c] = s.nonzeros[i][c][:nBlocks]
+			}
 		}
 	}
 }

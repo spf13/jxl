@@ -327,3 +327,64 @@ func TestModularDebug(t *testing.T) {
 		}
 	}
 }
+
+// TestScorePredictorExtremeResiduals checks that residuals whose packed form
+// needs all 32 bits land in the last bucket instead of indexing past it, and
+// that a channel with such residuals still encodes and decodes exactly.
+func TestScorePredictorExtremeResiduals(t *testing.T) {
+	c := newModChannel(9, 5, 0, 0)
+	for i := range c.data {
+		if i%2 == 0 {
+			c.data[i] = 1 << 30
+		}
+	}
+
+	m := &modImage{bitDepth: 8, channels: []*modChannel{c}}
+
+	sawTop := false
+
+	for _, p := range []uint8{predGradient, predWest, predNorth, predSelect} {
+		counts, total, ok := scorePredictor(c, nil, p, nil)
+		if !ok {
+			continue
+		}
+		if total != uint32(len(c.data)) {
+			t.Fatalf("predictor %d: total %d, want %d", p, total, len(c.data))
+		}
+		if counts[residualBuckets-1] > 0 {
+			sawTop = true
+		}
+	}
+
+	if !sawTop {
+		t.Fatal("no predictor produced a 32-bit residual bucket")
+	}
+
+	tree := &maTree{nodes: serializeTree(&treeSpec{
+		property: 4, val: 0,
+		left:  predictorLeaf(predWest),
+		right: predictorLeaf(predWest),
+	})}
+	tree.finish()
+
+	var w bitWriter
+
+	m.encodeStream(&w, &groupHeader{wp: defaultWeightedHeader()}, tree, 1)
+	if err := w.err(); err != nil {
+		t.Fatal(err)
+	}
+
+	got := emptyLike(m)
+
+	r := newBitReader(append(w.bytes(), 0, 0, 0, 0, 0, 0, 0, 0))
+	got.decodeStream(r, nil, nil, 1)
+	if err := r.err(); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := range c.data {
+		if got.channels[0].data[i] != c.data[i] {
+			t.Fatalf("sample %d: got %d, want %d", i, got.channels[0].data[i], c.data[i])
+		}
+	}
+}

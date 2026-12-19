@@ -63,21 +63,38 @@ func (h hybridUint) extraBits(token uint32) int {
 }
 
 func uintConfigCost(h hybridUint, hist []histEntry, s *uintCostScratch,
-	maxAlphabet int, limit float64,
+	maxAlphabet int, total, limit float64,
 ) (float64, bool) {
 	tokens, used := s.tokens, s.used[:0]
+	splitToken := h.splitToken
+	splitExp := h.splitExponent
+	msbIn := h.msbInToken
+	lsbIn := h.lsbInToken
+	inToken := msbIn + lsbIn
+	lowMask := uint32(1)<<lsbIn - 1
+	msbMask := uint32(1)<<msbIn - 1
 
-	defer func() { s.used = used }()
-
-	var raw, total float64
+	var raw float64
 
 	for _, e := range hist {
-		token, nbits, _ := h.encode(e.value)
+		v := e.value
+		token := v
+
+		if v >= splitToken {
+			n := uint32(bits.Len32(v)) - 1
+			nbits := n - inToken
+			low := v & lowMask
+			msb := (v >> (nbits + lsbIn)) & msbMask
+			token = splitToken + ((n-splitExp)<<inToken | msb<<lsbIn | low)
+			raw += float64(e.count) * float64(nbits)
+		}
 
 		if int(token) >= maxAlphabet || raw >= limit {
 			for _, t := range used {
 				tokens[t] = 0
 			}
+
+			s.used = used
 
 			return 0, false
 		}
@@ -87,27 +104,49 @@ func uintConfigCost(h hybridUint, hist []histEntry, s *uintCostScratch,
 		}
 
 		tokens[token] += e.count
-		raw += float64(e.count) * float64(nbits)
-		total += float64(e.count)
 	}
 
+	s.used = used
+
 	cost := raw
+	logCache, logGen, gen := s.logCache, s.logGen, s.gen
 
 	for _, t := range used {
 		c := tokens[t]
-		cost += float64(c)*math.Log2(total/float64(c)) + tableBitsPerSymbol
 		tokens[t] = 0
+
+		var lg float64
+
+		if uint64(c) < uint64(len(logCache)) {
+			if logGen[c] == gen {
+				lg = logCache[c]
+			} else {
+				lg = math.Log2(total / float64(c))
+				logCache[c] = lg
+				logGen[c] = gen
+			}
+		} else {
+			lg = math.Log2(total / float64(c))
+		}
+
+		cost += float64(c)*lg + tableBitsPerSymbol
 	}
 
 	return cost, true
 }
 
 type uintCostScratch struct {
-	tokens []uint32
-	used   []uint32
+	tokens   []uint32
+	used     []uint32
+	logCache []float64
+	logGen   []uint32
+	gen      uint32
 }
 
-const tableBitsPerSymbol = 3
+const (
+	tableBitsPerSymbol = 3
+	logRatioCacheSize  = 4096
+)
 
 func chooseUintConfig(hist []histEntry, logAlphaSize, maxAlphabet int,
 	s *uintCostScratch,
@@ -121,6 +160,22 @@ func chooseUintConfig(hist []histEntry, logAlphaSize, maxAlphabet int,
 
 	s.tokens = s.tokens[:maxAlphabet]
 
+	if len(s.logCache) < logRatioCacheSize {
+		s.logCache = make([]float64, logRatioCacheSize)
+		s.logGen = make([]uint32, logRatioCacheSize)
+	}
+
+	s.gen++
+	if s.gen == 0 {
+		clear(s.logGen)
+		s.gen = 1
+	}
+
+	var total float64
+	for _, e := range hist {
+		total += float64(e.count)
+	}
+
 	for se := 0; se <= logAlphaSize; se++ {
 		for msb := 0; msb <= se; msb++ {
 			for lsb := 0; lsb+msb <= se; lsb++ {
@@ -130,7 +185,7 @@ func chooseUintConfig(hist []histEntry, logAlphaSize, maxAlphabet int,
 
 				h := newHybridUint(uint32(se), uint32(msb), uint32(lsb))
 
-				cost, ok := uintConfigCost(h, hist, s, maxAlphabet, bestCost)
+				cost, ok := uintConfigCost(h, hist, s, maxAlphabet, total, bestCost)
 				if ok && cost < bestCost {
 					best, bestCost = h, cost
 				}

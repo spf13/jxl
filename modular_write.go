@@ -253,9 +253,14 @@ func predictorCandidates(effort int) []uint8 {
 	}
 }
 
+// residualBuckets covers the packed residual widths 0..32. A residual with
+// |diff| >= 1<<30 packs to 32 bits, so the last bucket (index 32) is used; it
+// is also the value of the entropy coder's own alphabet.
+const residualBuckets = 33
+
 // residualCost estimates the bits a channel takes, bucketing residuals the way
 // the entropy coder does and adding the bits below each bucket.
-func residualCost(counts *[32]uint32, total uint32) float64 {
+func residualCost(counts *[residualBuckets]uint32, total uint32) float64 {
 	if total == 0 {
 		return 0
 	}
@@ -277,6 +282,152 @@ func residualCost(counts *[32]uint32, total uint32) float64 {
 	return bits
 }
 
+// scorePredictor buckets the residuals of a single-predictor channel pass
+// without building an MA tree, computing unused tree properties, or calling
+// the weighted predictor when p != predWeighted. It preserves walkChannel's
+// exact int32 range check.
+func scorePredictor(c *modChannel, wph *weightedHeader, p uint8, wp *wpState) ([residualBuckets]uint32, uint32, bool) {
+	var (
+		counts [residualBuckets]uint32
+		total  uint32
+	)
+
+	if p == predGradient || p == predWest || p == predNorth || p == predSelect {
+		for y := range c.h {
+			row := c.row(y)
+			if y == 0 || c.w < 2 {
+				for x := range c.w {
+					d := predictionAt(c, x, y)
+					guess := predictOneSlow(p, d)
+					diff := int64(row[x]) - guess
+					if int64(int32(diff)) != diff {
+						return counts, total, false
+					}
+					counts[bits.Len32(packSigned(int32(diff)))]++
+					total++
+				}
+				continue
+			}
+
+			rowTop := c.row(y - 1)
+			{
+				d := predictionAt(c, 0, y)
+				guess := predictOneSlow(p, d)
+				diff := int64(row[0]) - guess
+				if int64(int32(diff)) != diff {
+					return counts, total, false
+				}
+				counts[bits.Len32(packSigned(int32(diff)))]++
+				total++
+			}
+
+			switch p {
+			case predGradient:
+				for x := 1; x < c.w; x++ {
+					left := int64(row[x-1])
+					top := int64(rowTop[x])
+					tl := int64(rowTop[x-1])
+					diff := int64(row[x]) - clampedGradient(left, top, tl)
+					if int64(int32(diff)) != diff {
+						return counts, total, false
+					}
+					counts[bits.Len32(packSigned(int32(diff)))]++
+					total++
+				}
+			case predWest:
+				for x := 1; x < c.w; x++ {
+					diff := int64(row[x]) - int64(row[x-1])
+					if int64(int32(diff)) != diff {
+						return counts, total, false
+					}
+					counts[bits.Len32(packSigned(int32(diff)))]++
+					total++
+				}
+			case predNorth:
+				for x := 1; x < c.w; x++ {
+					diff := int64(row[x]) - int64(rowTop[x])
+					if int64(int32(diff)) != diff {
+						return counts, total, false
+					}
+					counts[bits.Len32(packSigned(int32(diff)))]++
+					total++
+				}
+			case predSelect:
+				for x := 1; x < c.w; x++ {
+					diff := int64(row[x]) - predSelectOne(int64(row[x-1]), int64(rowTop[x]), int64(rowTop[x-1]))
+					if int64(int32(diff)) != diff {
+						return counts, total, false
+					}
+					counts[bits.Len32(packSigned(int32(diff)))]++
+					total++
+				}
+			}
+		}
+
+		return counts, total, true
+	}
+
+	useWP := p == predWeighted
+	if useWP {
+		wp.reset(wph, c.w)
+	}
+
+	for y := range c.h {
+		if useWP {
+			wp.beginRow(y)
+		}
+
+		row := c.row(y)
+
+		rowTop, rowTopTop := row, row
+		if y > 0 {
+			rowTop = c.row(y - 1)
+		}
+		if y > 1 {
+			rowTopTop = c.row(y - 2)
+		}
+
+		for x := range c.w {
+			var d predData
+
+			if y > 1 && x > 1 && x+2 < c.w {
+				d = predData{
+					left:          row[x-1],
+					top:           rowTop[x],
+					topleft:       rowTop[x-1],
+					topright:      rowTop[x+1],
+					leftleft:      row[x-2],
+					toptop:        rowTopTop[x],
+					toprightright: rowTop[x+2],
+				}
+			} else {
+				d = predictionAt(c, x, y)
+			}
+
+			var guess int64
+			if useWP {
+				guess, _ = wp.predictAndProperty(x, &d)
+			} else {
+				guess = predictOne(p, d, 0)
+			}
+
+			diff := int64(row[x]) - guess
+			if int64(int32(diff)) != diff {
+				return counts, total, false
+			}
+
+			counts[bits.Len32(packSigned(int32(diff)))]++
+			total++
+
+			if useWP {
+				wp.updateErrors(row[x], x)
+			}
+		}
+	}
+
+	return counts, total, true
+}
+
 func (m *modImage) choosePredictors(wph *weightedHeader, streamID int, effort int) []uint8 {
 	out := make([]uint8, len(m.channels))
 	candidates := predictorCandidates(effort)
@@ -293,21 +444,7 @@ func (m *modImage) choosePredictors(wph *weightedHeader, streamID int, effort in
 		best := math.Inf(1)
 
 		for _, p := range candidates {
-			tree := &maTree{nodes: serializeTree(predictorLeaf(p))}
-			tree.finish()
-
-			var (
-				counts [32]uint32
-				total  uint32
-			)
-
-			ok := m.walkChannel(tree, wph, i, streamID, &scratch, func(_ []int32, _ uint32, residual int32) bool {
-				counts[bits.Len32(packSigned(residual))]++
-				total++
-
-				return true
-			})
-
+			counts, total, ok := scorePredictor(c, wph, p, &scratch.wp)
 			if !ok {
 				continue
 			}

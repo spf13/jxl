@@ -1,5 +1,7 @@
 package jxl
 
+import "sync"
+
 var lfQuantDefault = [3]float32{1.0 / 4096, 1.0 / 512, 1.0 / 256}
 
 type lfQuantFactors struct {
@@ -41,7 +43,7 @@ type frame struct {
 	predictor  uint8
 	predictors []uint8
 	threads    int
-	workers    *[]worker
+	workers    *[]*worker
 }
 
 type rect struct {
@@ -275,6 +277,14 @@ func (f *frame) decodeGroups(sections []*bitReader) error {
 	}
 
 	workers := f.takeWorkers(nw)
+	clean := false
+	defer func() {
+		if clean {
+			f.putWorkers(workers)
+		} else {
+			f.resetWorkers()
+		}
+	}()
 
 	lfDim := f.hdr.lfGroupDim()
 	lfx, _ := f.hdr.sizeLFGroups()
@@ -292,7 +302,7 @@ func (f *frame) decodeGroups(sections []*bitReader) error {
 			}
 		}
 
-		if err := f.decodeGroup(&workers[w], br, f.groupRect(g%lfx, g/lfx, lfDim),
+		if err := f.decodeGroup(workers[w], br, f.groupRect(g%lfx, g/lfx, lfDim),
 			3, 1<<30, 1+numLF+g); err != nil {
 			return err
 		}
@@ -332,7 +342,7 @@ func (f *frame) decodeGroups(sections []*bitReader) error {
 		workers[i].alloc(f, passes)
 	}
 
-	return overTasks(nw, numGroups, func(w, g int) error {
+	err = overTasks(nw, numGroups, func(w, g int) error {
 		readers := workers[w].readers
 
 		for pass := range passes {
@@ -340,7 +350,7 @@ func (f *frame) decodeGroups(sections []*bitReader) error {
 		}
 
 		if f.vardct != nil {
-			if err := f.decodeVarDCTGroup(&workers[w], g, readers); err != nil {
+			if err := f.decodeVarDCTGroup(workers[w], g, readers); err != nil {
 				return err
 			}
 		}
@@ -349,7 +359,7 @@ func (f *frame) decodeGroups(sections []*bitReader) error {
 			minShift, maxShift := f.hdr.pass.bracket(pass)
 			id := 1 + numLF*3 + numQuantTables + numGroups*pass + g
 
-			if err := f.decodeGroup(&workers[w], readers[pass],
+			if err := f.decodeGroup(workers[w], readers[pass],
 				f.groupRect(g%gx, g/gx, dim), minShift, maxShift, id); err != nil {
 				return err
 			}
@@ -357,6 +367,11 @@ func (f *frame) decodeGroups(sections []*bitReader) error {
 
 		return nil
 	})
+	if err == nil {
+		clean = true
+	}
+
+	return err
 }
 
 func (f *frame) groupRect(gx, gy, dim int) rect {
@@ -369,16 +384,95 @@ type worker struct {
 	readers []*bitReader
 }
 
-func (f *frame) takeWorkers(n int) []worker {
+var workerPool sync.Pool
+
+func (f *frame) takeWorkers(n int) []*worker {
 	if f.workers == nil {
-		return make([]worker, n)
+		ws := make([]*worker, n)
+		for i := range ws {
+			if w, ok := workerPool.Get().(*worker); ok {
+				ws[i] = w
+			} else {
+				ws[i] = new(worker)
+			}
+		}
+
+		return ws
 	}
 
-	if len(*f.workers) < n {
-		*f.workers = append(*f.workers, make([]worker, n-len(*f.workers))...)
+	for len(*f.workers) < n {
+		if w, ok := workerPool.Get().(*worker); ok {
+			*f.workers = append(*f.workers, w)
+		} else {
+			*f.workers = append(*f.workers, new(worker))
+		}
 	}
 
 	return (*f.workers)[:n]
+}
+
+const (
+	// Cap pooled modular group scratch so a single large modular frame
+	// (e.g. groupSizeShift=3) does not pin oversized buffers in workerPool.
+	maxPooledGroupData  = 1 << 20 // 4 MiB of int32 samples
+	maxPooledGroupChans = 256
+
+	// Cap pooled coefficient scratch at a 512x512 group, twice the standard
+	// 256x256 one, so ordinary VarDCT frames keep reusing it while a
+	// groupSizeShift=3 frame does not pin 4 MiB per plane.
+	maxPooledCoeffs = 512 * 512
+
+	// maxPooledNonzeros is one nonzero entry per 8x8 block of such a group.
+	maxPooledNonzeros = maxPooledCoeffs / (blockDim * blockDim)
+)
+
+// resetWorkers empties the frame's worker slice after a failed decode,
+// clearing the whole backing array so stale *worker pointers are not pinned in
+// it while the next decode runs.
+func (f *frame) resetWorkers() {
+	if f.workers == nil {
+		return
+	}
+
+	ws := (*f.workers)[:cap(*f.workers)]
+	clear(ws)
+	*f.workers = ws[:0]
+}
+
+func (f *frame) putWorkers(ws []*worker) {
+	// Release into the shared pool only after clearing full capacities of
+	// frame-scoped pointer slices so bitReaders, frame channels, and MA
+	// histograms are not pinned in tails beyond len.
+	for i, w := range ws {
+		clear(w.readers[:cap(w.readers)])
+		clear(w.dct.passes[:cap(w.dct.passes)])
+		clear(w.group.dest[:cap(w.group.dest)])
+		clear(w.group.sub.channels[:cap(w.group.sub.channels)])
+		clear(w.group.sub.near[:cap(w.group.sub.near)])
+		w.group.reset()
+		if cap(w.group.data) > maxPooledGroupData || cap(w.group.chans) > maxPooledGroupChans {
+			// Drop chans with data because modChannel.data slices into data.
+			w.group.data = nil
+			w.group.chans = nil
+		}
+
+		for c := range 3 {
+			if cap(w.dct.coeffs[c]) > maxPooledCoeffs {
+				w.dct.coeffs[c] = nil
+			}
+
+			for pass := range w.dct.nonzeros {
+				if cap(w.dct.nonzeros[pass][c]) > maxPooledNonzeros {
+					w.dct.nonzeros[pass][c] = nil
+				}
+			}
+		}
+
+		workerPool.Put(w)
+		ws[i] = nil
+	}
+
+	f.resetWorkers()
 }
 
 func (w *worker) alloc(f *frame, passes int) {

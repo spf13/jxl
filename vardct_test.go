@@ -3,6 +3,7 @@ package jxl
 import (
 	"math"
 	"math/rand/v2"
+	"os"
 	"testing"
 )
 
@@ -1147,6 +1148,235 @@ func TestFrameEncodeSplitsBack(t *testing.T) {
 					t.Fatalf("%v: section %d byte %d is %d, want %d", dims, i, j, v, b)
 				}
 			}
+		}
+	}
+}
+
+func TestWorkerPoolTruncatedStreamDoesNotCorruptNextDecode(t *testing.T) {
+	data, err := os.ReadFile("testdata/streams/dct_mid_e7.jxl")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want, err := decodeFloatBytes(data, Options{Level: 10, Threads: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var sawErr bool
+	for cut := len(data) / 2; cut < len(data)-1; cut += max(1, len(data)/16) {
+		if _, err := decodeFloatBytes(data[:cut], Options{Level: 10, Threads: 1}); err != nil {
+			sawErr = true
+		}
+
+		for range 2 {
+			got, err := decodeFloatBytes(data, Options{Level: 10, Threads: 1})
+			if err != nil {
+				t.Fatalf("cut %d: valid decode failed: %v", cut, err)
+			}
+
+			if len(got.Frames) != len(want.Frames) {
+				t.Fatalf("cut %d: frame count mismatch", cut)
+			}
+
+			for fi := range want.Frames {
+				a, b := want.Frames[fi], got.Frames[fi]
+				if len(a) != len(b) {
+					t.Fatalf("cut %d frame %d: plane len mismatch", cut, fi)
+				}
+				for i := range a {
+					if math.Float32bits(a[i]) != math.Float32bits(b[i]) {
+						t.Fatalf("cut %d frame %d sample %d: got %g, want %g", cut, fi, i, b[i], a[i])
+					}
+				}
+			}
+		}
+	}
+
+	if !sawErr {
+		t.Fatal("expected at least one truncated decode to fail")
+	}
+}
+
+func TestWorkerPoolPutWorkersClearsTailsAndDropsOversized(t *testing.T) {
+	var f frame
+
+	w := new(worker)
+	br := new(bitReader)
+	ch := new(modChannel)
+	ah := new(ansHistogram)
+	hu := new(hybridUint)
+	win := make([]uint32, 8)
+
+	w.readers = []*bitReader{br, br, br}
+	w.dct.passes = []acPass{
+		{r: br, sr: symbolReader{lz77: lz77State{window: win}}},
+		{r: br, sr: symbolReader{lz77: lz77State{window: win}}},
+	}
+	w.group.dest = []*modChannel{ch, ch, ch}
+	w.group.sub.channels = []*modChannel{ch, ch}
+	w.group.sub.near = []nearQuad{{ah: ah, huCfg: hu}, {ah: ah, huCfg: hu}, {ah: ah, huCfg: hu}}
+
+	readersBack := w.readers[:cap(w.readers)]
+	passesBack := w.dct.passes[:cap(w.dct.passes)]
+	destBack := w.group.dest[:cap(w.group.dest)]
+	subChansBack := w.group.sub.channels[:cap(w.group.sub.channels)]
+	nearBack := w.group.sub.near[:cap(w.group.sub.near)]
+
+	// Shrink len below cap to mirror a later channel or pass using fewer entries.
+	w.readers = w.readers[:1]
+	w.dct.passes = w.dct.passes[:0]
+	w.group.dest = w.group.dest[:0]
+	w.group.sub.channels = w.group.sub.channels[:1]
+	w.group.sub.near = w.group.sub.near[:1]
+
+	ws := []*worker{w}
+	f.putWorkers(ws)
+
+	if ws[0] != nil {
+		t.Fatal("putWorkers did not clear caller slice entry")
+	}
+	for i, p := range readersBack {
+		if p != nil {
+			t.Fatalf("readers[%d] not cleared", i)
+		}
+	}
+	for i, p := range passesBack {
+		if p.r != nil || p.sr.lz77.window != nil {
+			t.Fatalf("dct.passes[%d] not cleared", i)
+		}
+	}
+	for i, p := range destBack {
+		if p != nil {
+			t.Fatalf("group.dest[%d] not cleared", i)
+		}
+	}
+	for i, p := range subChansBack {
+		if p != nil {
+			t.Fatalf("group.sub.channels[%d] not cleared", i)
+		}
+	}
+	for i, q := range nearBack {
+		if q.ah != nil || q.huCfg != nil {
+			t.Fatalf("group.sub.near[%d] not cleared", i)
+		}
+	}
+
+	// Buffers at the cap are kept; oversized data or chans drop both.
+	atCap := &worker{group: groupScratch{
+		data:  make([]int32, maxPooledGroupData),
+		chans: make([]modChannel, maxPooledGroupChans),
+	}}
+	f.putWorkers([]*worker{atCap})
+	if atCap.group.data == nil || atCap.group.chans == nil {
+		t.Fatal("buffers at pool cap should be retained")
+	}
+
+	overData := &worker{group: groupScratch{
+		data:  make([]int32, maxPooledGroupData+1),
+		chans: make([]modChannel, 2),
+	}}
+	f.putWorkers([]*worker{overData})
+	if overData.group.data != nil || overData.group.chans != nil {
+		t.Fatal("oversized group.data must drop both data and chans")
+	}
+
+	overChans := &worker{group: groupScratch{
+		data:  make([]int32, 16),
+		chans: make([]modChannel, maxPooledGroupChans+1),
+	}}
+	f.putWorkers([]*worker{overChans})
+	if overChans.group.data != nil || overChans.group.chans != nil {
+		t.Fatal("oversized group.chans must drop both data and chans")
+	}
+}
+
+func TestWorkerPoolDropsOversizedDCTScratch(t *testing.T) {
+	var f frame
+	f.vardct = &varDCT{passes: make([]varDCTPass, 11)}
+	f.hdr.groupSizeShift = 3
+
+	dim := f.hdr.groupDim()
+
+	w := new(worker)
+	w.alloc(&f, 1)
+
+	if got := cap(w.dct.coeffs[0]); got != dim*dim {
+		t.Fatalf("coeffs cap %d, want %d", got, dim*dim)
+	}
+	if got, want := cap(w.dct.nonzeros[0][0]), (dim>>3)*(dim>>3); got != want {
+		t.Fatalf("nonzeros cap %d, want %d", got, want)
+	}
+
+	f.putWorkers([]*worker{w})
+
+	for c := range 3 {
+		if cap(w.dct.coeffs[c]) != 0 {
+			t.Fatalf("oversized coeffs[%d] retained with cap %d", c, cap(w.dct.coeffs[c]))
+		}
+	}
+	for pass := range w.dct.nonzeros {
+		for c := range 3 {
+			if cap(w.dct.nonzeros[pass][c]) != 0 {
+				t.Fatalf("oversized nonzeros[%d][%d] retained with cap %d",
+					pass, c, cap(w.dct.nonzeros[pass][c]))
+			}
+		}
+	}
+}
+
+func TestWorkerPoolRetainsStandardDCTScratch(t *testing.T) {
+	var f frame
+	f.vardct = &varDCT{passes: make([]varDCTPass, 11)}
+
+	for _, shift := range []uint32{1, 2} {
+		f.hdr.groupSizeShift = shift
+
+		w := new(worker)
+		w.alloc(&f, 1)
+
+		coeffs, nonzeros := cap(w.dct.coeffs[0]), cap(w.dct.nonzeros[0][0])
+		if coeffs == 0 || nonzeros == 0 {
+			t.Fatalf("shift %d: scratch not allocated", shift)
+		}
+
+		f.putWorkers([]*worker{w})
+
+		for c := range 3 {
+			if cap(w.dct.coeffs[c]) != coeffs {
+				t.Fatalf("shift %d: coeffs[%d] cap %d, want %d",
+					shift, c, cap(w.dct.coeffs[c]), coeffs)
+			}
+		}
+		for pass := range w.dct.nonzeros {
+			for c := range 3 {
+				if cap(w.dct.nonzeros[pass][c]) != nonzeros {
+					t.Fatalf("shift %d: nonzeros[%d][%d] cap %d, want %d",
+						shift, pass, c, cap(w.dct.nonzeros[pass][c]), nonzeros)
+				}
+			}
+		}
+	}
+}
+
+func TestFrameResetWorkersClearsBacking(t *testing.T) {
+	ws := make([]*worker, 2, 5)
+	ws[0], ws[1] = new(worker), new(worker)
+
+	backing := ws[:cap(ws)]
+	backing[2], backing[3], backing[4] = new(worker), new(worker), new(worker)
+
+	var f frame
+	f.workers = &ws
+
+	f.resetWorkers()
+
+	if len(ws) != 0 {
+		t.Fatalf("worker slice len %d, want 0", len(ws))
+	}
+	for i, p := range backing {
+		if p != nil {
+			t.Fatalf("backing[%d] not cleared", i)
 		}
 	}
 }
