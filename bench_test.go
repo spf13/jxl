@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -87,6 +88,90 @@ func BenchmarkEncode(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+// photoImage16 returns a 16-bit photo-like bitmap: smooth gradients plus a
+// ripple texture, with low bytes that are neither zero nor a copy of the high
+// byte, so linearization takes its general path.
+func photoImage16(w, h int) *image.NRGBA64 {
+	m := image.NewNRGBA64(image.Rect(0, 0, w, h))
+	rng := rand.New(rand.NewPCG(7, 11))
+
+	for y := range h {
+		for x := range w {
+			fx, fy := float64(x), float64(y)
+
+			sample := func(phase float64) uint16 {
+				v := 0.5 +
+					0.30*math.Sin((1.7*fx+0.9*fy)/97+phase) +
+					0.16*math.Sin((3.1*fx-2.3*fy)/53+0.5*phase) +
+					0.07*math.Sin((fx+fy)/3.9)
+
+				return uint16(min(max(v, 0), 1)*65535)&0xff00 | uint16(rng.Uint32()&0xff)
+			}
+
+			m.SetNRGBA64(x, y, color.NRGBA64{R: sample(0), G: sample(0.33), B: sample(0.71), A: 0xffff})
+		}
+	}
+
+	return m
+}
+
+// premultiplied copies m into the premultiplied image model Encode gets from
+// image/png for an opaque 16-bit RGB source.
+func premultiplied(m *image.NRGBA64) *image.RGBA64 {
+	out := image.NewRGBA64(m.Bounds())
+
+	for y := m.Bounds().Min.Y; y < m.Bounds().Max.Y; y++ {
+		for x := m.Bounds().Min.X; x < m.Bounds().Max.X; x++ {
+			c := m.NRGBA64At(x, y)
+			out.SetRGBA64(x, y, color.RGBA64{
+				R: uint16(uint32(c.R) * uint32(c.A) / 0xffff),
+				G: uint16(uint32(c.G) * uint32(c.A) / 0xffff),
+				B: uint16(uint32(c.B) * uint32(c.A) / 0xffff),
+				A: c.A,
+			})
+		}
+	}
+
+	return out
+}
+
+// BenchmarkEncodeRGB16 measures 16-bit lossy encoding at effort 7, distance 1,
+// one thread, sRGB transfer.
+func BenchmarkEncodeRGB16(b *testing.B) {
+	const w, h = 2048, 1536
+
+	src := photoImage16(w, h)
+
+	for _, tc := range []struct {
+		name string
+		src  image.Image
+	}{
+		{"rgba64", premultiplied(src)},
+		{"nrgba64", src},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			opts := EncodeOptions{Effort: 7, Distance: 1.0, Threads: 1, Color: ColorSRGB}
+			var pixels int64
+
+			b.ReportAllocs()
+
+			for b.Loop() {
+				if err := Encode(io.Discard, tc.src, opts); err != nil {
+					b.Fatal(err)
+				}
+
+				pixels += w * h
+			}
+
+			b.StopTimer()
+
+			if n := b.Elapsed().Seconds(); n > 0 {
+				b.ReportMetric(float64(pixels)/n/1e6, "Mpixel/s")
+			}
+		})
 	}
 }
 

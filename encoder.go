@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"io"
 	"math"
+	"sync"
 )
 
 func encodeFilter() restorationFilter {
@@ -802,9 +803,9 @@ func imageSamples(m image.Image) sampleSource {
 		}, extra), extra, bits}
 	case *image.RGBA:
 		return sampleSource{samples8(func(x, y int) (uint8, uint8, uint8, uint8) {
-			c := color.NRGBAModel.Convert(src.RGBAAt(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
+			c := src.RGBAAt(b.Min.X+x, b.Min.Y+y)
 
-			return c.R, c.G, c.B, c.A
+			return unpremul8(c.R, c.A), unpremul8(c.G, c.A), unpremul8(c.B, c.A), c.A
 		}, extra), extra, bits}
 	case *image.Gray:
 		return sampleSource{samples8(func(x, y int) (uint8, uint8, uint8, uint8) {
@@ -820,9 +821,9 @@ func imageSamples(m image.Image) sampleSource {
 		}, extra), extra, bits}
 	case *image.RGBA64:
 		return sampleSource{samples16(func(x, y int) (uint16, uint16, uint16, uint16) {
-			c := color.NRGBA64Model.Convert(src.RGBA64At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA64)
+			c := src.RGBA64At(b.Min.X+x, b.Min.Y+y)
 
-			return c.R, c.G, c.B, c.A
+			return unpremul16(c.R, c.A), unpremul16(c.G, c.A), unpremul16(c.B, c.A), c.A
 		}, extra), extra, bits}
 	case *image.Gray16:
 		return sampleSource{samples16(func(x, y int) (uint16, uint16, uint16, uint16) {
@@ -1191,32 +1192,100 @@ func qualityToDistance(q int) float32 {
 	return 53.0/3000*f*f - 23.0/20*f + 25
 }
 
+// linearTable16 maps every 16-bit sample to linear light through conv, which
+// receives the sample scaled into [0,1]. Each entry is computed exactly as the
+// scalar path does, so the table is bit-identical; building one costs a
+// math.Pow per sample value, paid once on the first 16-bit encode.
+func linearTable16(conv func(uint32) float32) *[1 << 16]float32 {
+	t := new([1 << 16]float32)
+
+	for v := range t {
+		t[v] = conv(uint32(v))
+	}
+
+	return t
+}
+
+// srgb16Linear and bt70916Linear hold the tables 16-bit input reads. They are
+// built on first use: eagerly, every decode-only importer would pay their
+// 512 KiB and build time for tables it never reads.
+var (
+	srgb16Linear = sync.OnceValue(func() *[1 << 16]float32 {
+		return linearTable16(func(v uint32) float32 { return srgbToLinear(float32(v) / 65535) })
+	})
+	bt70916Linear = sync.OnceValue(func() *[1 << 16]float32 {
+		return linearTable16(func(v uint32) float32 { return bt709ToLinear(float32(v) / 65535) })
+	})
+)
+
+// srgb8Linear holds the table entry for every 8-bit sRGB sample, the value an
+// 8-bit source's c*0x101 scaling lands on. Keeping those lookups in a
+// kilobyte of table instead of scattered across the 16-bit one keeps 8-bit
+// input from costing more than it did per-sample, and computing them directly
+// leaves the 16-bit table unbuilt for 8-bit input.
 var srgb8Linear = func() (t [256]float32) {
 	for i := range t {
-		t[i] = srgbToLinear(float32(i*257) / 65535)
+		t[i] = srgbToLinear(float32(i*0x101) / 65535)
 	}
 
 	return t
 }()
 
+// linearFrom16 returns the linear light of a 16-bit sRGB sample. The row
+// readers pass at most 0xffff, since color.NRGBA64Model truncates what
+// image.Image.At returns; a larger sample takes the scalar path.
 func linearFrom16(v uint32) float32 {
-	if v>>8 == v&0xff {
-		return srgb8Linear[v>>8]
+	if v <= 0xffff {
+		if v>>8 == v&0xff {
+			return srgb8Linear[v>>8]
+		}
+
+		return srgb16Linear()[v]
 	}
 
 	return srgbToLinear(float32(v) / 65535)
 }
 
 // linearizerFor returns the transfer function that undoes the one the decoder
-// applies to a codestream tagged with c.
-func linearizerFor(c ColorSpace) func(uint32) float32 {
+// applies to a codestream tagged with c. depth16 says the samples come from a
+// 16-bit source, whose table is then resolved once here so no sample re-enters
+// the lazy initializer; 8-bit input, the common case, builds none.
+func linearizerFor(c ColorSpace, depth16 bool) func(uint32) float32 {
 	switch c {
 	case ColorBT2020:
-		return func(v uint32) float32 { return bt709ToLinear(float32(v) / 65535) }
+		if !depth16 {
+			return func(v uint32) float32 { return bt709ToLinear(float32(v) / 65535) }
+		}
+
+		t := bt70916Linear()
+
+		return func(v uint32) float32 {
+			if v <= 0xffff {
+				return t[v]
+			}
+
+			return bt709ToLinear(float32(v) / 65535)
+		}
 	case ColorLinearSRGB:
 		return func(v uint32) float32 { return float32(v) / 65535 }
 	default:
-		return linearFrom16
+		if !depth16 {
+			return linearFrom16
+		}
+
+		t := srgb16Linear()
+
+		return func(v uint32) float32 {
+			if v>>8 == v&0xff {
+				return srgb8Linear[v>>8]
+			}
+
+			if v <= 0xffff {
+				return t[v]
+			}
+
+			return srgbToLinear(float32(v) / 65535)
+		}
 	}
 }
 
@@ -1338,10 +1407,37 @@ func imageAlpha(m image.Image) *alphaSource {
 	return nil
 }
 
-func imageRows(m image.Image) rowSource { return imageRowsFor(m, linearFrom16) }
+// unpremul16 returns the sample color.NRGBA64Model reads from a premultiplied
+// 16-bit value and its alpha.
+func unpremul16(v, a uint16) uint16 {
+	switch a {
+	case 0xffff:
+		return v
+	case 0:
+		return 0
+	}
 
-func imageRowsFor(m image.Image, conv func(uint32) float32) rowSource {
+	return uint16(uint32(v) * 0xffff / uint32(a))
+}
+
+// unpremul8 is unpremul16 for premultiplied 8-bit samples, matching what
+// color.NRGBAModel reads from them.
+func unpremul8(v, a uint8) uint8 {
+	switch a {
+	case 0xff:
+		return v
+	case 0:
+		return 0
+	}
+
+	return uint8(uint32(v) * 0xffff / uint32(a) >> 8)
+}
+
+func imageRows(m image.Image) rowSource { return imageRowsFor(m, ColorSRGB) }
+
+func imageRowsFor(m image.Image, c ColorSpace) rowSource {
 	b := m.Bounds()
+	conv := linearizerFor(c, imageDepth(m) == 16)
 
 	linear := func(at func(x, y int) (uint32, uint32, uint32)) rowSource {
 		return linearRows(at, conv)
@@ -1356,9 +1452,10 @@ func imageRowsFor(m image.Image, conv func(uint32) float32) rowSource {
 		})
 	case *image.RGBA:
 		return linear(func(x, y int) (uint32, uint32, uint32) {
-			c := color.NRGBAModel.Convert(src.RGBAAt(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
+			c := src.RGBAAt(b.Min.X+x, b.Min.Y+y)
 
-			return uint32(c.R) * 0x101, uint32(c.G) * 0x101, uint32(c.B) * 0x101
+			return uint32(unpremul8(c.R, c.A)) * 0x101, uint32(unpremul8(c.G, c.A)) * 0x101,
+				uint32(unpremul8(c.B, c.A)) * 0x101
 		})
 	case *image.NRGBA64:
 		return linear(func(x, y int) (uint32, uint32, uint32) {
@@ -1368,9 +1465,10 @@ func imageRowsFor(m image.Image, conv func(uint32) float32) rowSource {
 		})
 	case *image.RGBA64:
 		return linear(func(x, y int) (uint32, uint32, uint32) {
-			c := color.NRGBA64Model.Convert(src.RGBA64At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA64)
+			c := src.RGBA64At(b.Min.X+x, b.Min.Y+y)
 
-			return uint32(c.R), uint32(c.G), uint32(c.B)
+			return uint32(unpremul16(c.R, c.A)), uint32(unpremul16(c.G, c.A)),
+				uint32(unpremul16(c.B, c.A))
 		})
 	case *image.Gray:
 		return linear(func(x, y int) (uint32, uint32, uint32) {
@@ -1445,7 +1543,7 @@ func Encode(w io.Writer, m image.Image, opts ...EncodeOptions) error {
 		src := imageSamples(m)
 		data, err = encodeModularImage(&src, width, height, p)
 	} else {
-		data, err = encodeVarDCTImage(imageRowsFor(m, linearizerFor(o.Color)), width, height, p)
+		data, err = encodeVarDCTImage(imageRowsFor(m, o.Color), width, height, p)
 	}
 
 	if err != nil {
