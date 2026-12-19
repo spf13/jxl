@@ -3,6 +3,7 @@ package jxl
 import (
 	"math"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -158,18 +159,60 @@ func TestIDCTAsmMatchesGo(t *testing.T) {
 	}
 }
 
-// xybTol bounds the difference between the XYB kernels and the portable
-// reference. On GOAMD64=v3 the compiler fuses the reference's matrix
-// multiply-add into FMA, rounding once, where the assembly multiplies and adds
-// separately and the two agree exactly with that unfused evaluation. The
-// matrix sum is a near-cancelling sum of ~unit products, so the fusible
-// rounding is an ULP of those products, and the linear segment of the sRGB
-// transfer scales it by up to 12.92. The bound stays far below an 8-bit step.
-const xybTol = 4e-5
+// xybSRGBReference evaluates the XYB to sRGB transform the way the amd64
+// kernels do: every multiply and add rounds to float32, with no fused
+// multiply-add. The explicit float32 conversions stop the compiler from
+// contracting them, so on GOAMD64=v3 the reference stays bit-identical to the
+// assembly instead of drifting by an ULP where it would otherwise fuse.
+func xybSRGBReference(p *xybParams, x, y, b float32) (float32, float32, float32) {
+	l := float32(y+x) - p.biasCbrt[0]
+	m := float32(y-x) - p.biasCbrt[1]
+	s := b - p.biasCbrt[2]
 
-// withinTol reports whether a and b differ by at most xybTol.
+	l = float32(float32(l*l) * float32(l*p.intensityScale))
+	m = float32(float32(m*m) * float32(m*p.intensityScale))
+	s = float32(float32(s*s) * float32(s*p.intensityScale))
+
+	l = float32(p.scaledBias[0] + l)
+	m = float32(p.scaledBias[1] + m)
+	s = float32(p.scaledBias[2] + s)
+
+	return xybLinearToSRGB(float32(float32(p.mat[1]*m)+float32(p.mat[0]*l)) + float32(p.mat[2]*s)),
+		xybLinearToSRGB(float32(float32(p.mat[4]*m)+float32(p.mat[3]*l)) + float32(p.mat[5]*s)),
+		xybLinearToSRGB(float32(float32(p.mat[7]*m)+float32(p.mat[6]*l)) + float32(p.mat[8]*s))
+}
+
+// xybLinearToSRGB evaluates the transfer function unfused, matching the amd64
+// kernels' separate multiplies and adds.
+func xybLinearToSRGB(v float32) float32 {
+	sign := float32(1)
+	if v < 0 {
+		sign, v = -1, -v
+	}
+
+	if v < 0.0031308 {
+		return float32(sign * float32(v*12.92))
+	}
+
+	x := float32(math.Sqrt(float64(v)))
+	yp, yq := srgbP[4], srgbQ[4]
+
+	for i := 3; i >= 0; i-- {
+		yp = float32(float32(yp*x) + srgbP[i])
+		yq = float32(float32(yq*x) + srgbQ[i])
+	}
+
+	return float32(sign * float32(yp/yq))
+}
+
+// xybFusedTol bounds the difference on the NEON and RVV kernels, which fuse
+// their multiply-adds and so round differently from the unfused reference.
+// The bound stays far below an 8-bit output step.
+const xybFusedTol = 4e-5
+
+// withinTol reports whether a and b differ by at most xybFusedTol.
 func withinTol(a, b float32) bool {
-	return math.Abs(float64(a)-float64(b)) <= xybTol
+	return math.Abs(float64(a)-float64(b)) <= xybFusedTol
 }
 
 func TestXYBAsmMatchesGo(t *testing.T) {
@@ -204,8 +247,7 @@ func TestXYBAsmMatchesGo(t *testing.T) {
 		copy(wb, b)
 
 		for i := range wx {
-			cr, cg, cb := p.apply(wx[i], wy[i], wb[i])
-			wx[i], wy[i], wb[i] = linearToSRGB(cr), linearToSRGB(cg), linearToSRGB(cb)
+			wx[i], wy[i], wb[i] = xybSRGBReference(&p, wx[i], wy[i], wb[i])
 		}
 
 		for _, wide := range []bool{false, true} {
@@ -227,7 +269,18 @@ func TestXYBAsmMatchesGo(t *testing.T) {
 				xybSRGBAsm(&gx[0], &gy[0], &gb[0], n, k)
 			}
 
+			// The amd64 kernels multiply and add separately, so they match
+			// the unfused reference bit for bit at every GOAMD64 level.
 			for i := range wx {
+				if runtime.GOARCH == "amd64" {
+					if gx[i] != wx[i] || gy[i] != wy[i] || gb[i] != wb[i] {
+						t.Fatalf("wide %v n=%d sample %d: got %v %v %v, want %v %v %v",
+							wide, n, i, gx[i], gy[i], gb[i], wx[i], wy[i], wb[i])
+					}
+
+					continue
+				}
+
 				if !withinTol(gx[i], wx[i]) || !withinTol(gy[i], wy[i]) || !withinTol(gb[i], wb[i]) {
 					t.Fatalf("wide %v n=%d sample %d: got %v %v %v, want %v %v %v",
 						wide, n, i, gx[i], gy[i], gb[i], wx[i], wy[i], wb[i])
