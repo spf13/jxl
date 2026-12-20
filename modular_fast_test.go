@@ -183,9 +183,10 @@ func TestModularPrefixNeighborFastPath(t *testing.T) {
 
 	data := append(w.bytes(), 0, 0, 0, 0, 0, 0, 0, 0)
 
-	before := modularNeighborDecodes.Load()
+	var decodes int64
 
 	fast := emptyLike(src)
+	fast.neighborDecodes = &decodes
 
 	r := newBitReader(data)
 	fast.decodeStream(r, nil, nil, 1)
@@ -193,7 +194,7 @@ func TestModularPrefixNeighborFastPath(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if n := modularNeighborDecodes.Load() - before; n != int64(len(src.channels)) {
+	if n := decodes; n != int64(len(src.channels)) {
 		t.Fatalf("compiled dispatch decoded %d channels, want %d", n, len(src.channels))
 	}
 

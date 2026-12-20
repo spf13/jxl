@@ -1,7 +1,5 @@
 package jxl
 
-import "sync/atomic"
-
 type modChannel struct {
 	w, h           int
 	hshift, vshift int
@@ -33,6 +31,10 @@ type modImage struct {
 	// near holds the compiled channel tree of the channel being decoded.
 	// Each worker owns its modImage, so the buffer carries across streams.
 	near []nearQuad
+	// neighborDecodes, when non-nil, counts the channels decoded through
+	// decodeChannelNeighbor. Production leaves it nil, so decoding writes no
+	// shared state; a test points its own modImage at a counter it owns.
+	neighborDecodes *int64
 }
 
 func (m *modImage) newChannel(w, h, hshift, vshift int) *modChannel {
@@ -995,10 +997,6 @@ func (m *modImage) decodeChannel(r *bitReader, sr *symbolReader, tree *maTree,
 // fast path against the generic loop.
 var modularFastPath = true
 
-// modularNeighborDecodes counts the channels decoded through
-// decodeChannelNeighbor, so tests can check the compiled dispatch ran.
-var modularNeighborDecodes atomic.Int64
-
 // maxFastSubtree bounds the nodes channelSubtree inspects per channel, and
 // maxFastDepth the branch depth it follows, so a hostile tree falls back to
 // the general decoder before the inspection costs more than it saves.
@@ -1705,7 +1703,9 @@ const channelNeighborMask = 1<<4 | 1<<5 | 1<<6 | 1<<7 | 1<<8
 func (m *modImage) decodeChannelNeighbor(r *bitReader, sr *symbolReader, tree *maTree,
 	c *modChannel, quads []nearQuad, used uint64, props []int32,
 ) {
-	modularNeighborDecodes.Add(1)
+	if m.neighborDecodes != nil {
+		*m.neighborDecodes++
+	}
 
 	needGrad := used&(1<<8) != 0
 	fastANS := !sr.useLZ77 && !tree.histograms.usePrefix

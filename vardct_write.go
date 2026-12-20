@@ -470,8 +470,12 @@ func (f *frame) encodeVarDCTLF(w *bitWriter, g int, hdr *groupHeader, tree *maTr
 			inB := float32(qb[x]) * fac[2]
 
 			v.lf[1][off+x] = inY
-			v.lf[0][off+x] = inY*cflX + inX
-			v.lf[2][off+x] = inY*cflB + inB
+			// The conversions round both products, blocking contraction, so
+			// this reference stays bit-identical to the decoder's on FMA
+			// targets and test inputs cannot drift by an ULP after the
+			// cancellation in inY*cflX + inX.
+			v.lf[0][off+x] = float32(inY*cflX) + float32(inX)
+			v.lf[2][off+x] = float32(inY*cflB) + float32(inB)
 
 			if v.bctx.numLFContexts <= 1 {
 				continue

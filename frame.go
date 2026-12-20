@@ -496,8 +496,11 @@ type groupScratch struct {
 }
 
 func (g *groupScratch) reset() {
-	g.sub = modImage{arena: g, near: g.sub.near}
-	g.sub.channels = g.sub.channels[:0]
+	// Release the channels the last stream pinned but keep their array: the
+	// struct literal below clears the pointer slice, so truncating it there
+	// without this would drop the capacity and reallocate every group.
+	clear(g.sub.channels)
+	g.sub = modImage{arena: g, near: g.sub.near, channels: g.sub.channels[:0]}
 	g.crops = g.crops[:0]
 	g.dest = g.dest[:0]
 	g.used = 0

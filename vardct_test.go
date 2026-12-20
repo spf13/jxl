@@ -1291,6 +1291,33 @@ func TestWorkerPoolPutWorkersClearsTailsAndDropsOversized(t *testing.T) {
 	}
 }
 
+// TestGroupScratchResetKeepsChannelCapacity checks reset clears the channels a
+// stream pinned while keeping the slice's array, so every group reuses it.
+func TestGroupScratchResetKeepsChannelCapacity(t *testing.T) {
+	var g groupScratch
+
+	first := &modChannel{w: 2, h: 2, data: make([]int32, 4)}
+	second := &modChannel{w: 3, h: 1, data: make([]int32, 3)}
+	g.sub.channels = append(g.sub.channels, first, second)
+
+	g.reset()
+
+	if cap(g.sub.channels) < 2 {
+		t.Fatalf("reset dropped the channel array, cap %d", cap(g.sub.channels))
+	}
+	if len(g.sub.channels) != 0 {
+		t.Fatalf("reset left %d channels", len(g.sub.channels))
+	}
+	for i, c := range g.sub.channels[:cap(g.sub.channels)] {
+		if c != nil {
+			t.Fatalf("channel %d still points at %p", i, c)
+		}
+	}
+	if g.sub.arena != &g {
+		t.Fatal("reset dropped the arena")
+	}
+}
+
 func TestWorkerPoolDropsOversizedDCTScratch(t *testing.T) {
 	var f frame
 	f.vardct = &varDCT{passes: make([]varDCTPass, 11)}

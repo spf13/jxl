@@ -457,8 +457,11 @@ func (f *frame) decodeVarDCTLF(r *bitReader, g int, globalTree *maTree) {
 				inB := float32(qb[x]) * fac[2]
 
 				v.lf[1][off+x] = inY
-				v.lf[0][off+x] = inY*cflX + inX
-				v.lf[2][off+x] = inY*cflB + inB
+				// The conversions round both products, so neither can
+				// contract into the add: this reconstruction stays
+				// bit-identical to the encoder's on every target.
+				v.lf[0][off+x] = float32(inY*cflX) + float32(inX)
+				v.lf[2][off+x] = float32(inY*cflB) + float32(inB)
 			}
 		}
 	} else {
